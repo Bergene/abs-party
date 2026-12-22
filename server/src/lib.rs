@@ -8,8 +8,9 @@ pub mod ws_handler;
 
 use std::sync::Arc;
 use axum::{
-    extract::{ws::WebSocketUpgrade, State},
-    http::{Method, StatusCode, header},
+    extract::{ws::WebSocketUpgrade, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -69,6 +70,7 @@ pub fn build_app(config: Config) -> Router {
                 .append_index_html_on_directories(true)
                 .fallback(ServeFile::new(format!("{}/index.html", &config.static_dir))),
         )
+        .layer(middleware::from_fn(cache_headers))
         .layer(build_cors(&config))
         .with_state(state)
 }
@@ -91,6 +93,27 @@ pub async fn run() {
         .await
         .expect("bind failed");
     axum::serve(listener, app).await.unwrap();
+}
+
+/// Without Cache-Control browsers guess, and may run an outdated SPA against an updated server.
+/// So everything is revalidated, except the build's assets: their file names contain a hash.
+async fn cache_headers(req: Request, next: Next) -> Response {
+    let is_asset = req.uri().path().starts_with("/assets/");
+    let mut resp = next.run(req).await;
+    // A missing asset gets the index.html fallback, which must not be cached as that asset
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|ct| ct.as_bytes().starts_with(b"text/html"));
+    let value = if is_asset && !is_html && resp.status().is_success() {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    resp.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static(value));
+    resp
 }
 
 // --- Handlers ---

@@ -1,6 +1,7 @@
 // REST API calls go through our own backend proxy at /api/abs-proxy to avoid CORS issues.
-// Audio is the exception: the browser streams it straight from ABS (see trackUrl).
+// Audio files are the exception: the browser streams them straight from ABS (see trackUrl).
 import { authFetch } from './session.js'
+import { randomId } from '../utils/id.js'
 
 const PROXY = '/api/abs-proxy'
 
@@ -79,12 +80,27 @@ export async function createBookmark(libraryItemId, time, title) {
 export async function startPlaybackSession(libraryItemId) {
   const resp = await post(`/api/items/${libraryItemId}/play`, {
     mediaPlayer: 'html5',
-    supportedMimeTypes: ['audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm', 'audio/flac'],
+    supportedMimeTypes: playableMimeTypes(),
     deviceInfo: { deviceId: getDeviceId(), deviceName: 'ABS Party Web' },
     forceDirectPlay: false,
   })
   if (!resp.ok) throw new Error('Failed to start playback session')
   return resp.json()
+}
+
+/** ABS transcodes whatever isn't listed here */
+function playableMimeTypes() {
+  const audio = document.createElement('audio')
+  return ['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/webm', 'audio/flac']
+    .filter((type) => audio.canPlayType(type))
+}
+
+/**
+ * Transcoded (HLS) books go through our proxy: hls.js loads them with XHR, which the browser
+ * blocks cross-origin because ABS sends no CORS headers by default.
+ */
+export function hlsUrl(track) {
+  return `${PROXY}${track.contentUrl}`
 }
 
 /**
@@ -106,7 +122,7 @@ export async function closeSession(sessionId, currentTime, timeListened) {
 function getDeviceId() {
   let id = localStorage.getItem('absPartyDeviceId')
   if (!id) {
-    id = crypto.randomUUID()
+    id = randomId()
     localStorage.setItem('absPartyDeviceId', id)
   }
   return id

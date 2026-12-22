@@ -90,6 +90,7 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getLibraries, getLibraryItems, searchLibraryItems } from '../api/abs.js'
 import { loadRoomSettings, saveRoomSettings } from '../utils/roomSettings.js'
+import { randomId } from '../utils/id.js'
 
 const router = useRouter()
 
@@ -185,7 +186,7 @@ function pick(item) {
 
 function createRoom() {
   const item = pickedItem.value
-  const roomId = crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+  const roomId = randomId().slice(0, 8)
   // Room.vue reads these back when sending create_room
   saveRoomSettings(roomSettings)
   router.push({

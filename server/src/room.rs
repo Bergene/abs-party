@@ -14,6 +14,7 @@ pub struct Participant {
 }
 
 pub struct ReadyCheck {
+    pub id: Uuid,
     pub position: f64,
     pub expected: HashSet<Uuid>,
     pub ready: HashSet<Uuid>,

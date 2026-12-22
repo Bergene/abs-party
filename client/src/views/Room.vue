@@ -65,6 +65,9 @@
             </div>
             <div v-if="!canControl" class="locked-notice">🔒 Only the host can control playback</div>
             <div v-if="buffering" class="buffering-notice">Buffering…</div>
+            <div v-if="player.failed.value" class="audio-error">
+              Can't load the audio. Your browser needs to reach Audiobookshelf at {{ absBase }}
+            </div>
             <button v-if="player.blocked.value" class="btn-unblock" @click="resumeBlockedAudio">
               🔈 Your browser blocked audio. Tap to listen along
             </button>
@@ -616,7 +619,10 @@ async function leaveRoom() {
 }
 
 function copyLink() {
-  navigator.clipboard.writeText(`${location.origin}/room/${roomId.value}`)
+  const link = `${location.origin}/room/${roomId.value}`
+  // The clipboard API only exists on HTTPS and localhost
+  if (navigator.clipboard) navigator.clipboard.writeText(link)
+  else window.prompt('Copy the invite link:', link)
 }
 
 function fmt(s) {
@@ -661,6 +667,7 @@ function fmt(s) {
 .play-btn.buffering { background: #fdcb6e; border-color: #fdcb6e; color: #2d3436; }
 .locked-notice { font-size: 0.8rem; color: #888; }
 .btn-unblock { background: #fdcb6e; color: #2d3436; border: none; border-radius: 8px; padding: 0.6rem 1rem; cursor: pointer; font-weight: 600; }
+.audio-error { font-size: 0.85rem; color: #ff7675; text-align: center; overflow-wrap: anywhere; }
 .buffering-notice { font-size: 0.8rem; color: #fdcb6e; }
 
 .volume-row { display: flex; align-items: center; justify-content: center; }

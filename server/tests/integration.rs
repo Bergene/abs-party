@@ -55,6 +55,28 @@ async fn unknown_route_returns_404_or_fallback() {
     assert!(resp.status().is_client_error() || resp.status().is_success());
 }
 
+/// After an update, browsers must not keep running the old SPA against the new server
+#[tokio::test]
+async fn only_hashed_assets_are_cached_without_revalidation() {
+    let dir = std::env::temp_dir().join(format!("abs-party-static-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>").unwrap();
+    std::fs::write(dir.join("assets/index-abc.js"), "x").unwrap();
+    for (path, expected) in [
+        ("/", "no-cache"),
+        ("/room/abcd1234", "no-cache"),
+        ("/api/config", "no-cache"),
+        ("/assets/index-abc.js", "public, max-age=31536000, immutable"),
+        ("/assets/index-gone.js", "no-cache"),
+    ] {
+        let mut cfg = test_config();
+        cfg.static_dir = dir.to_str().unwrap().into();
+        let resp = build_app(cfg).oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.headers()["cache-control"], expected, "{path}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // --- Login / token refresh ---
 
 /// Fake ABS 3: no `user.token`; the refresh token is only in the body if asked for
@@ -613,6 +635,29 @@ async fn proxy_forwards_path_query_and_token() {
     let (status, _, body) = proxy_get(&abs, "api/libraries/lib1/search?q=fox&limit=40", Some("tok")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8(body).unwrap(), "/api/libraries/lib1/search?q=fox&limit=40 Bearer tok");
+}
+
+#[tokio::test]
+async fn proxy_forwards_only_playlists_and_segments_of_hls_streams() {
+    let (abs, hits) = spawn_counting_abs().await;
+    let id = "09c4e9ef-c12a-432c-b92f-88cc47add86a";
+    for file in ["output.m3u8", "output-12.ts"] {
+        let (status, _, _) = proxy_get(&abs, &format!("hls/{id}/{file}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{file}");
+    }
+    for path in [
+        format!("hls/{id}/files.txt"),
+        format!("hls/{id}/output"),
+        format!("hls/{id}/a.b.ts"),
+        format!("hls/{id}/%2e%2e"),
+        "hls/../output.ts".into(),
+        "hls/%2e%2e/output.ts".into(),
+        format!("hls/{id}/x%2foutput.ts"),
+    ] {
+        let (status, _, _) = proxy_get(&abs, &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

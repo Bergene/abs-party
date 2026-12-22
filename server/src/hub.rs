@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -9,6 +9,39 @@ use crate::models::{ItemInfo, RoomSettings, ServerMessage};
 use crate::room::{now_millis, Participant, ReadyCheck, Room};
 
 pub type RoomMap = Arc<DashMap<String, Arc<Mutex<Room>>>>;
+
+/// How long a play waits for everyone to buffer. Clients report ready after 20s at the latest
+/// (READY_FALLBACK_MS), so whoever hasn't by now has most likely lost their connection.
+const READY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Waits for `expected` to report ready, then plays. The caller tells the clients.
+fn start_ready_check(arc: &Arc<Mutex<Room>>, room: &mut Room, position: f64, expected: HashSet<Uuid>) {
+    let id = Uuid::new_v4();
+    room.ready_check = Some(ReadyCheck { id, position, expected, ready: HashSet::new() });
+    let arc = Arc::downgrade(arc);
+    tokio::spawn(async move {
+        tokio::time::sleep(READY_TIMEOUT).await;
+        let Some(arc) = arc.upgrade() else { return };
+        let mut room = arc.lock().await;
+        // Finished, cancelled or replaced in the meantime?
+        if room.ready_check.as_ref().is_some_and(|c| c.id == id) {
+            tracing::info!("room {}: not everyone got ready in time, playing anyway", room.id);
+            finish_ready_check(&mut room);
+        }
+    });
+}
+
+fn finish_ready_check(room: &mut Room) {
+    let Some(check) = room.ready_check.take() else { return };
+    room.playing = true;
+    room.position = check.position;
+    room.play_started_at = Some(Instant::now());
+    room.broadcast(&ServerMessage::Play {
+        position: check.position,
+        host_time: now_millis(),
+        sender_name: String::new(),
+    });
+}
 
 pub fn new_room_map() -> RoomMap {
     Arc::new(DashMap::new())
@@ -81,7 +114,7 @@ pub async fn join_room(
         room.pause_now();
         let mut expected: HashSet<Uuid> = room.participants.iter().map(|p| p.id).collect();
         expected.insert(newcomer_id);
-        room.ready_check = Some(ReadyCheck { position: pos, expected, ready: HashSet::new() });
+        start_ready_check(&arc, &mut room, pos, expected);
         Some(pos)
     } else {
         None
@@ -124,7 +157,7 @@ pub async fn handle_play_intent(rooms: &RoomMap, room_id: &str, sender_id: Uuid,
         room.pause_now();
         room.position = position;
         let expected: HashSet<Uuid> = room.participants.iter().map(|p| p.id).collect();
-        room.ready_check = Some(ReadyCheck { position, expected, ready: HashSet::new() });
+        start_ready_check(&arc, &mut room, position, expected);
         // Broadcast to ALL participants (including sender) so everyone starts buffering
         room.broadcast(&ServerMessage::PlayIntent { position, sender_name, joined: false });
     }
@@ -141,16 +174,7 @@ pub async fn handle_ready(rooms: &RoomMap, room_id: &str, sender_id: Uuid) {
             false
         };
         if fire_play {
-            let pos = room.ready_check.as_ref().unwrap().position;
-            room.ready_check = None;
-            room.playing = true;
-            room.position = pos;
-            room.play_started_at = Some(Instant::now());
-            room.broadcast(&ServerMessage::Play {
-                position: pos,
-                host_time: now_millis(),
-                sender_name: String::new(),
-            });
+            finish_ready_check(&mut room);
         }
     }
 }
@@ -247,16 +271,7 @@ pub async fn leave_room(rooms: &RoomMap, room_id: &str, participant_id: Uuid) {
                         check.expected.is_subset(&check.ready)
                     };
                     if fire_play {
-                        let pos = room.ready_check.as_ref().unwrap().position;
-                        room.ready_check = None;
-                        room.playing = true;
-                        room.position = pos;
-                        room.play_started_at = Some(Instant::now());
-                        room.broadcast(&ServerMessage::Play {
-                            position: pos,
-                            host_time: now_millis(),
-                            sender_name: String::new(),
-                        });
+                        finish_ready_check(&mut room);
                     }
                 }
             }
@@ -298,6 +313,40 @@ mod tests {
         assert!(validate_room_id("abcd1234").is_ok());
         assert!(validate_room_id("ABCD1234").is_ok());
         assert!(validate_room_id("AbCd1234").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_starts_even_if_a_listener_never_gets_ready() {
+        let rooms = new_room_map();
+        let (host, mut host_rx) = make_participant("Alice");
+        let host_id = host.id;
+        create_room(&rooms, "testroom".into(), make_item(), 0.0, host, RoomSettings::default()).await.unwrap();
+        let (ghost, _ghost_rx) = make_participant("Bob");
+        join_room(&rooms, "testroom", ghost).await.unwrap();
+
+        handle_play_intent(&rooms, "testroom", host_id, 42.0).await;
+        handle_ready(&rooms, "testroom", host_id).await;
+        let started = tokio::time::Instant::now();
+        loop {
+            if let ServerMessage::Play { position, .. } = host_rx.recv().await.unwrap() {
+                assert_eq!(position, 42.0);
+                break;
+            }
+        }
+        assert!(started.elapsed() >= READY_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_timeout_does_not_undo_a_later_pause() {
+        let rooms = new_room_map();
+        let (host, _host_rx) = make_participant("Alice");
+        let host_id = host.id;
+        create_room(&rooms, "testroom".into(), make_item(), 0.0, host, RoomSettings::default()).await.unwrap();
+        handle_play_intent(&rooms, "testroom", host_id, 42.0).await;
+        handle_pause(&rooms, "testroom", host_id, 42.0).await;
+        tokio::time::sleep(READY_TIMEOUT * 2).await;
+        let arc = rooms.get("testroom").unwrap().clone();
+        assert!(!arc.lock().await.playing);
     }
 
     #[tokio::test]

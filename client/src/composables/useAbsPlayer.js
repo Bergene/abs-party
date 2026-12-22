@@ -1,8 +1,24 @@
 import { ref, onUnmounted } from 'vue'
 import Hls from 'hls.js'
-import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, trackUrl } from '../api/abs.js'
+import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl } from '../api/abs.js'
 
 const SYNC_INTERVAL_MS = 10_000
+
+// ABS answers 404 for a segment it hasn't transcoded yet; hls.js would give up on that
+const HLS_FRAG_POLICY = {
+  default: {
+    maxTimeToFirstByteMs: 10_000,
+    maxLoadTimeMs: 120_000,
+    timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 },
+    errorRetry: {
+      maxNumRetry: 8,
+      retryDelayMs: 1000,
+      maxRetryDelayMs: 8000,
+      shouldRetry: (config, count, _isTimeout, resp, retry) =>
+        resp?.code === 404 ? count < config.maxNumRetry : retry,
+    },
+  },
+}
 
 export function useAbsPlayer(absBase) {
   const audio = new Audio()
@@ -15,6 +31,8 @@ export function useAbsPlayer(absBase) {
   const isPlaying = ref(false)
   // True when the browser refused to start audio without a user gesture (autoplay policy)
   const blocked = ref(false)
+  // True when the audio can't be loaded (ABS unreachable from this browser, unsupported file, ...)
+  const failed = ref(false)
   const saved = parseFloat(localStorage.getItem('absPartyVolume'))
   if (isFinite(saved) && saved >= 0 && saved <= 1) {
     audio.volume = saved
@@ -31,6 +49,8 @@ export function useAbsPlayer(absBase) {
   let lastSyncTime = 0
   let currentItemId = null
 
+  audio.addEventListener('error', () => { failed.value = true })
+  audio.addEventListener('loadedmetadata', () => { failed.value = false })
   audio.addEventListener('timeupdate', () => {
     const offset = tracks[trackIndex]?.startOffset ?? 0
     currentTime.value = offset + audio.currentTime
@@ -76,12 +96,8 @@ export function useAbsPlayer(absBase) {
 
     if (audioTracks.length > 0) {
       const first = audioTracks[0]
-      const rawUrl = first.contentUrl?.startsWith('http')
-        ? first.contentUrl
-        : `${absBase}${first.contentUrl}`
-
-      if (rawUrl.includes('.m3u8')) {
-        loadHls(rawUrl)
+      if (first.contentUrl?.includes('.m3u8')) {
+        loadHls(hlsUrl(first), session.currentTime)
       } else {
         tracks = audioTracks
         trackIndex = 0
@@ -93,10 +109,11 @@ export function useAbsPlayer(absBase) {
     return session
   }
 
-  function loadHls(src) {
+  function loadHls(src, startPosition) {
     hls?.destroy()
     if (Hls.isSupported()) {
-      hls = new Hls()
+      hls = new Hls({ startPosition: startPosition || -1, fragLoadPolicy: HLS_FRAG_POLICY })
+      hls.on(Hls.Events.ERROR, (_evt, data) => { if (data.fatal) failed.value = true })
       hls.loadSource(src)
       hls.attachMedia(audio)
     } else {
@@ -224,5 +241,5 @@ export function useAbsPlayer(absBase) {
 
   onUnmounted(close)
 
-  return { open, play, pause, seekTo, setSpeed, setVolume, close, currentTime, duration, volume, isPlaying, blocked, audio }
+  return { open, play, pause, seekTo, setSpeed, setVolume, close, currentTime, duration, volume, isPlaying, blocked, failed, audio }
 }

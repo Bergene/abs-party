@@ -8,6 +8,7 @@ import {
   syncProgress,
   closeSession,
   trackUrl,
+  hlsUrl,
 } from './abs.js'
 import { auth } from './session.js'
 
@@ -28,7 +29,7 @@ beforeEach(() => {
     getItem: vi.fn(() => 'device-uuid'),
     setItem: vi.fn(),
   })
-  vi.stubGlobal('crypto', { randomUUID: vi.fn(() => 'device-uuid') })
+  vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockImplementation((t) => (t === 'audio/ogg' ? '' : 'maybe'))
 })
 
 afterEach(() => {
@@ -137,6 +138,9 @@ describe('startPlaybackSession', () => {
       expect.objectContaining({ method: 'POST' })
     )
     expect(result.id).toBe('sess-1')
+    const { supportedMimeTypes } = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(supportedMimeTypes).toContain('audio/aac')
+    expect(supportedMimeTypes).not.toContain('audio/ogg') // this browser can't: ABS should transcode
   })
 })
 
@@ -144,6 +148,12 @@ describe('trackUrl', () => {
   it('uses the tokenless session URL, so playback outlives the access token', () => {
     expect(trackUrl('https://abs.example', 'sess-1', { index: 2, contentUrl: '/api/items/i/file/9' }))
       .toBe('https://abs.example/public/session/sess-1/track/2')
+  })
+})
+
+describe('hlsUrl', () => {
+  it('goes through our proxy, as ABS does not allow cross-origin XHR', () => {
+    expect(hlsUrl({ contentUrl: '/hls/sess-1/output.m3u8' })).toBe('/api/abs-proxy/hls/sess-1/output.m3u8')
   })
 })
 

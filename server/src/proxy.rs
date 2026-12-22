@@ -28,6 +28,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/session/:session_id/sync", post(forward))
         .route("/api/session/:session_id/close", post(forward))
         .route_layer(middleware::from_fn(reject_unsafe_segments))
+        // Has its own path check (file names contain a dot), so it's added after the layer
+        .route("/hls/:stream_id/:file", get(forward_hls))
         .fallback(|| async { (StatusCode::FORBIDDEN, "Not a permitted ABS endpoint") })
 }
 
@@ -74,6 +76,24 @@ async fn forward_cover(State(state): State<AppState>, uri: Uri) -> Response {
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
     }
     resp
+}
+
+/// Transcoded audio. ABS serves it without auth (the stream ID is the secret) but also without
+/// CORS headers, so hls.js can't load it from ABS directly like plain audio files.
+async fn forward_hls(State(state): State<AppState>, uri: Uri) -> Response {
+    // Checked undecoded, for the same reason as in reject_unsafe_segments
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let ok = match uri.path().split('/').collect::<Vec<_>>()[..] {
+        [_, _, stream, file] => {
+            safe(stream)
+                && matches!(file.split_once('.'), Some((name, "m3u8" | "ts")) if safe(name))
+        }
+        _ => false,
+    };
+    if !ok {
+        return (StatusCode::FORBIDDEN, "Not a permitted ABS endpoint").into_response();
+    }
+    send_upstream(&state, None, Method::GET, &uri, Bytes::new()).await
 }
 
 /// `uri` is relative to the nest point, i.e. already the ABS path (`/api/...`).

@@ -32,12 +32,12 @@ client/src/
 | `GET /health` | |
 | `*` | SPA, falls back to `index.html` |
 
-Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allowed without a Bearer token (ABS serves covers unauthenticated and `<img>` can't send headers); no token is ever forwarded for it. Audio is loaded straight from ABS: HLS (`/hls/...`) or direct-play tracks (`/public/session/<id>/track/<index>`). Neither needs a token while the playback session is open, so playback isn't cut off when the access token (1h by default) expires.
+Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allowed without a Bearer token (ABS serves covers unauthenticated and `<img>` can't send headers); no token is ever forwarded for it. Audio is loaded straight from ABS (`/public/session/<id>/track/<index>`), except books ABS has to transcode: their HLS files go through the proxy (`GET hls/<stream>/<file>`), because ABS sends no CORS headers for them. Neither needs a token while the playback session is open, so playback isn't cut off when the access token (1h by default) expires.
 
 ## Sync model
 
 - The server keeps the authoritative `position`, `playing` and `speed` for each room and extrapolates the position while playing.
-- **Play is two-phase (ready-check):** a `play_intent` makes everyone pause, seek and buffer; each client replies `ready` once its session is open and the audio has data (`utils/playable.js`, 20s fallback); once all have replied, the server broadcasts `play`.
+- **Play is two-phase (ready-check):** a `play_intent` makes everyone pause, seek and buffer; each client replies `ready` once its session is open and the audio has data (`utils/playable.js`, 20s fallback); once all have replied, or after 25s, the server broadcasts `play`.
 - **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, and every 2s hard-seeks if it is more than 2.5s off. (The server never sends `sync`.)
 - **Autoplay:** a browser may refuse `play()` without a user gesture (e.g. a guest opened the invite link directly). The player sets `blocked` and the room shows a "tap to listen along" button that resumes locally only.
 - `pause`/`seek` are applied immediately and sent to everyone except the sender. A `seek` (or `pause`) while a ready-check is pending cancels that play; the play button has to be pressed again.
