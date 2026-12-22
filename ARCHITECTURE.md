@@ -14,6 +14,7 @@ client/src/
   views/         Home (login), BookPicker (create room), Room (player)
   composables/   useAbsPlayer (hls.js / direct play), useWebSocket, useSyncEngine
   api/abs.js     ABS REST calls via /api/abs-proxy
+  api/session.js ABS tokens: storage, refresh, authFetch
   utils/roomSettings.js  last-used room settings (localStorage)
 ```
 
@@ -22,14 +23,16 @@ client/src/
 | Route | |
 |---|---|
 | `GET /ws` | WebSocket |
-| `POST /api/abs/login` | Username/password login, forwarded to ABS |
+| `POST /api/abs/login` | Username/password login, forwarded to ABS; returns `user.accessToken` and `user.refreshToken` |
+| `POST /api/abs/refresh` | `{ refresh_token }` -> new token pair. 401 = session over, 502 = ABS unreachable |
+| `POST /api/abs/logout` | `{ refresh_token }`, ends the ABS session |
 | `POST /api/abs/validate-key` | Validate an ABS API key via `/api/me` (not used by the UI) |
 | `/api/abs-proxy/api/...` | ABS REST proxy. Only the routes in `proxy.rs` (others 403, wrong method 405); every segment must be `[A-Za-z0-9_-]+` |
-| `GET /api/config` | `{ abs_base_url }` (runtime config for the SPA) |
+| `GET /api/config` | `{ abs_base_url }`, the public ABS URL (runtime config for the SPA) |
 | `GET /health` | |
 | `*` | SPA, falls back to `index.html` |
 
-Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allowed without a Bearer token (ABS serves covers unauthenticated and `<img>` can't send headers); no token is ever forwarded for it. Audio is loaded straight from ABS: HLS (`/hls/...`, no auth) or direct-play files with `?token=`.
+Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allowed without a Bearer token (ABS serves covers unauthenticated and `<img>` can't send headers); no token is ever forwarded for it. Audio is loaded straight from ABS: HLS (`/hls/...`) or direct-play tracks (`/public/session/<id>/track/<index>`). Neither needs a token while the playback session is open, so playback isn't cut off when the access token (1h by default) expires.
 
 ## Sync model
 

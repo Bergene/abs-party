@@ -1,6 +1,6 @@
 import { ref, onUnmounted } from 'vue'
 import Hls from 'hls.js'
-import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark } from '../api/abs.js'
+import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, trackUrl } from '../api/abs.js'
 
 const SYNC_INTERVAL_MS = 10_000
 
@@ -29,7 +29,6 @@ export function useAbsPlayer(absBase) {
   let syncTimer = null
   let listenedSinceSync = 0
   let lastSyncTime = 0
-  let currentToken = null
   let currentItemId = null
 
   audio.addEventListener('timeupdate', () => {
@@ -56,13 +55,12 @@ export function useAbsPlayer(absBase) {
     }
   })
 
-  async function open(token, libraryItemId) {
-    currentToken = token
+  async function open(libraryItemId) {
     currentItemId = libraryItemId
 
-    await savePreJoinBookmark(token, libraryItemId)
+    await savePreJoinBookmark(libraryItemId)
 
-    const session = await startPlaybackSession(null, token, libraryItemId)
+    const session = await startPlaybackSession(libraryItemId)
     sessionId.value = session.id
 
     const audioTracks = session.audioTracks ?? []
@@ -108,19 +106,16 @@ export function useAbsPlayer(absBase) {
   }
 
   function loadDirectTrack(track) {
-    const base = track.contentUrl.startsWith('http') ? '' : absBase
-    const url = `${base}${track.contentUrl}`
-    const sep = url.includes('?') ? '&' : '?'
-    audio.src = `${url}${sep}token=${encodeURIComponent(currentToken)}`
+    audio.src = trackUrl(absBase, sessionId.value, track)
     audio.load()
   }
 
-  async function savePreJoinBookmark(token, libraryItemId) {
+  async function savePreJoinBookmark(libraryItemId) {
     try {
-      const progress = await getProgress(null, token, libraryItemId)
+      const progress = await getProgress(libraryItemId)
       const time = Math.max(0, progress?.currentTime ?? 0)
       const ts = new Date().toISOString().slice(0, 19)
-      await createBookmark(null, token, libraryItemId, time, `pre_party_${ts}`)
+      await createBookmark(libraryItemId, time, `pre_party_${ts}`)
     } catch (e) {
       console.warn('Could not save pre-join bookmark:', e)
     }
@@ -163,6 +158,8 @@ export function useAbsPlayer(absBase) {
         audio.addEventListener('loadedmetadata', () => {
           audio.currentTime = inTrackTime
         }, { once: true })
+        // load() stopped the element
+        if (isPlaying.value) play()
       } else {
         audio.currentTime = inTrackTime
       }
@@ -187,7 +184,7 @@ export function useAbsPlayer(absBase) {
     lastSyncTime = audio.currentTime
 
     syncTimer = setInterval(async () => {
-      if (!sessionId.value || !currentToken) return
+      if (!sessionId.value) return
       const now = currentTime.value
       const delta = Math.max(0, now - lastSyncTime)
       listenedSinceSync += isPlaying.value ? delta : 0
@@ -195,7 +192,7 @@ export function useAbsPlayer(absBase) {
 
       if (listenedSinceSync >= 10) {
         try {
-          await syncProgress(null, currentToken, sessionId.value, now, listenedSinceSync)
+          await syncProgress(sessionId.value, now, listenedSinceSync)
           listenedSinceSync = 0
         } catch (e) {
           console.warn('Progress sync failed:', e)
@@ -211,14 +208,14 @@ export function useAbsPlayer(absBase) {
     hls = null
     tracks = []
     trackIndex = 0
-    if (sessionId.value && currentToken && currentItemId) {
+    if (sessionId.value && currentItemId) {
       const time = Math.max(0, currentTime.value)
       const ts = new Date().toISOString().slice(0, 19)
       try {
-        await createBookmark(null, currentToken, currentItemId, time, `leave_${ts}`)
+        await createBookmark(currentItemId, time, `leave_${ts}`)
       } catch {}
       try {
-        await closeSession(null, currentToken, sessionId.value, time, listenedSinceSync)
+        await closeSession(sessionId.value, time, listenedSinceSync)
       } catch {}
     }
     sessionId.value = null

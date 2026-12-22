@@ -1,10 +1,22 @@
+# Builds from source. In Portainer: Stacks > Add stack > Repository, and set the variables
+# below under "Environment variables" (see README).
 services:
   abs-party:
     build: .
+    # Rebuild on every deploy; otherwise an update would keep running the old image
+    pull_policy: build
     ports:
-      - "3456:3456"
+      - "${ABS_PARTY_PORT:-3456}:3456"
     environment:
-      - ABS_BASE_URL=${ABS_BASE_URL:-https://your.domain.here}
+      # Where this container reaches Audiobookshelf
+      - ABS_BASE_URL=${ABS_BASE_URL:?Set ABS_BASE_URL to the URL of your Audiobookshelf}
+      # Where the listeners' browsers reach it, if that's a different URL
+      - ABS_PUBLIC_URL=${ABS_PUBLIC_URL:-}
       - BIND=0.0.0.0:3456
       - RUST_LOG=abs_party=info
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3456/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
     restart: unless-stopped

@@ -148,7 +148,10 @@ pub struct AbsLoginResponse {
 pub struct AbsUser {
     pub id: String,
     pub username: String,
-    pub token: String,
+    /// Short-lived JWT (1h by default). ABS before 2.26 has neither of these, and its
+    /// permanent `token` is gone since 3.0.
+    pub access_token: String,
+    pub refresh_token: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]

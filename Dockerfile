@@ -25,7 +25,7 @@ RUN find src -name "*.rs" -exec touch {} + && cargo build --release
 # Stage 3: Runtime image
 # Same Debian release as rust:slim, so the binary finds the glibc it was linked against
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=backend-builder /app/server/target/release/abs-party ./
 COPY --from=frontend-builder /app/server/static/ ./static/

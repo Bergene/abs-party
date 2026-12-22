@@ -38,13 +38,12 @@
 </template>
 
 <script setup>
-import { inject, ref } from 'vue'
+import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { login } from '../api/abs.js'
+import { auth, setSession } from '../api/session.js'
 
 const router = useRouter()
-const auth = inject('auth')
-const setAuth = inject('setAuth')
 
 const form = ref({ username: '', password: '' })
 const loading = ref(false)
@@ -58,9 +57,9 @@ async function doLogin() {
   loading.value = true
   try {
     const data = await login(form.value.username, form.value.password)
-    setAuth(data.user.token, data.user.username, data.user.id)
+    setSession(data.user)
   } catch (e) {
-    error.value = 'Login failed. Check your credentials.'
+    error.value = e.message
   } finally {
     loading.value = false
   }

@@ -174,11 +174,12 @@
 
 <script setup>
 import { ref, reactive, computed, inject, onMounted, onUnmounted, watch, watchEffect } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket.js'
 import { useAbsPlayer } from '../composables/useAbsPlayer.js'
 import { useSyncEngine } from '../composables/useSyncEngine.js'
 import { getBookmarks, createBookmark } from '../api/abs.js'
+import { auth, freshToken } from '../api/session.js'
 import { useEventLog } from '../composables/useEventLog.js'
 import { useAudioCues } from '../composables/useAudioCues.js'
 import { useWakeLock } from '../composables/useWakeLock.js'
@@ -191,7 +192,6 @@ import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dism
 
 const route = useRoute()
 const router = useRouter()
-const auth = inject('auth')
 const absBase = inject('ABS_BASE')
 
 const roomId = ref(route.params.id)
@@ -313,11 +313,13 @@ onMounted(async () => {
     return
   }
 
+  const token = await roomToken()
+  if (!token) return
   if (isHostMode) {
     send({
       type: 'create_room',
       room_id: roomId.value,
-      abs_token: auth.token,
+      abs_token: token,
       item_id: route.query.itemId,  // the server looks up title/author from ABS
       settings: loadRoomSettings(),
     })
@@ -325,7 +327,7 @@ onMounted(async () => {
     send({
       type: 'join',
       room_id: roomId.value,
-      abs_token: auth.token,
+      abs_token: token,
     })
   }
 })
@@ -350,7 +352,7 @@ async function handleMessage(msg) {
     if (preparing.value && auth.token && roomState.item?.id) {
       preparing.value = false
       try {
-        await player.open(auth.token, roomState.item.id)
+        await player.open(roomState.item.id)
         bookmarkSaved.value = true
         setTimeout(() => { bookmarkSaved.value = false }, 5000)
         await loadBookmarks()
@@ -495,17 +497,29 @@ function resumeBlockedAudio() {
   player.play()
 }
 
-function rejoinRoom() {
+// The server checks the token when we join, so it has to be a current one
+async function roomToken() {
+  try {
+    return await freshToken()
+  } catch (e) {
+    fatalError.value = e.message
+    return null
+  }
+}
+
+async function rejoinRoom() {
+  const token = await roomToken()
+  if (!token) return
   if (isHostMode && roomState.item?.id) {
     send({
       type: 'create_room',
       room_id: roomId.value,
-      abs_token: auth.token,
+      abs_token: token,
       item_id: roomState.item.id,
       settings: { ...roomSettings },
     })
   } else if (roomId.value) {
-    send({ type: 'join', room_id: roomId.value, abs_token: auth.token })
+    send({ type: 'join', room_id: roomId.value, abs_token: token })
   }
 }
 
@@ -572,7 +586,7 @@ function seekRoom(pos) {
 async function loadBookmarks() {
   if (!roomState.item?.id) return
   try {
-    const data = await getBookmarks(null, auth.token, roomState.item.id)
+    const data = await getBookmarks(roomState.item.id)
     bookmarks.value = Array.isArray(data) ? data.sort((a, b) => b.time - a.time) : []
   } catch (e) {
     console.warn('Failed to load bookmarks:', e)
@@ -585,13 +599,16 @@ async function addBookmark() {
   const ts = new Date().toISOString().slice(0, 19)
   const title = newBookmarkTitle.value.trim() || ts
   try {
-    await createBookmark(null, auth.token, roomState.item.id, time, title)
+    await createBookmark(roomState.item.id, time, title)
     newBookmarkTitle.value = ''
     await loadBookmarks()
   } catch (e) {
     console.warn('Failed to create bookmark:', e)
   }
 }
+
+// However the room is left (Leave, Logout, back button): save the position while signed in
+onBeforeRouteLeave(() => player.close())
 
 async function leaveRoom() {
   await player.close()

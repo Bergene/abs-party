@@ -86,14 +86,12 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, inject, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getLibraries, getLibraryItems, searchLibraryItems } from '../api/abs.js'
 import { loadRoomSettings, saveRoomSettings } from '../utils/roomSettings.js'
 
 const router = useRouter()
-const auth = inject('auth')
-const absBase = inject('ABS_BASE')
 
 const libraries = ref([])
 const selectedLibId = ref('')
@@ -124,7 +122,7 @@ const roomSettings = reactive(loadRoomSettings())
 
 onMounted(async () => {
   try {
-    const data = await getLibraries(absBase, auth.token)
+    const data = await getLibraries()
     libraries.value = data.libraries || []
     if (libraries.value.length > 0) {
       await selectLib(libraries.value[0].id)
@@ -147,11 +145,11 @@ async function loadResults() {
   try {
     const q = search.value.trim()
     if (q) {
-      items.value = await searchLibraryItems(absBase, auth.token, selectedLibId.value, q)
+      items.value = await searchLibraryItems(selectedLibId.value, q)
       totalItems.value = 0
     } else {
       const desc = sort.value !== 'media.metadata.title'
-      const data = await getLibraryItems(absBase, auth.token, selectedLibId.value, page.value, sort.value, desc)
+      const data = await getLibraryItems(selectedLibId.value, page.value, sort.value, desc)
       items.value = data.results || []
       totalItems.value = data.total || 0
     }

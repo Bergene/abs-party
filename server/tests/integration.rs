@@ -23,9 +23,10 @@ async fn health_returns_ok() {
 }
 
 #[tokio::test]
-async fn config_endpoint_returns_abs_base_url() {
+async fn config_endpoint_returns_public_abs_url() {
     let mut cfg = test_config();
-    cfg.abs_base_url = "https://my.abs.example".into();
+    cfg.abs_base_url = "http://audiobookshelf:80".into();
+    cfg.abs_public_url = "https://my.abs.example".into();
 
     let app = build_app(cfg);
     let resp = app
@@ -52,6 +53,101 @@ async fn unknown_route_returns_404_or_fallback() {
         .unwrap();
     // Static file fallback returns 404 when static dir doesn't exist
     assert!(resp.status().is_client_error() || resp.status().is_success());
+}
+
+// --- Login / token refresh ---
+
+/// Fake ABS 3: no `user.token`; the refresh token is only in the body if asked for
+async fn spawn_fake_abs_auth() -> String {
+    use axum::{http::HeaderMap, response::IntoResponse, routing::post, Json};
+    fn user(access: &str, refresh: Option<&str>) -> Json<serde_json::Value> {
+        Json(serde_json::json!({ "user": {
+            "id": "u1", "username": "alice", "accessToken": access, "refreshToken": refresh
+        }}))
+    }
+    let app = axum::Router::new()
+        .route("/login", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            match body["password"].as_str() {
+                Some("right") => {
+                    let wants_tokens = headers.get("x-return-tokens").is_some_and(|v| v == "true");
+                    user("access-1", wants_tokens.then_some("refresh-1")).into_response()
+                }
+                Some("too-often") => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                // What ABS before 2.26 answers
+                Some("old-abs") => Json(serde_json::json!({ "user": { "id": "u1", "username": "alice", "token": "t" } })).into_response(),
+                _ => StatusCode::UNAUTHORIZED.into_response(),
+            }
+        }))
+        .route("/auth/refresh", post(|headers: HeaderMap| async move {
+            match headers.get("x-refresh-token").and_then(|v| v.to_str().ok()) {
+                Some("refresh-1") => user("access-2", Some("refresh-2")).into_response(),
+                _ => StatusCode::UNAUTHORIZED.into_response(),
+            }
+        }))
+        .route("/logout", post(|headers: HeaderMap| async move {
+            if headers.get("x-refresh-token").is_some_and(|v| v == "refresh-1") { StatusCode::OK } else { StatusCode::BAD_REQUEST }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn post_json(abs_url: &str, path: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let mut cfg = test_config();
+    cfg.abs_base_url = abs_url.into();
+    let req = Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    let resp = build_app(cfg).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn login_returns_access_and_refresh_token() {
+    let abs = spawn_fake_abs_auth().await;
+    let (status, json) = post_json(&abs, "/api/abs/login", serde_json::json!({"username":"alice","password":"right"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["user"]["accessToken"], "access-1");
+    assert_eq!(json["user"]["refreshToken"], "refresh-1");
+}
+
+#[tokio::test]
+async fn login_is_only_401_when_abs_rejects_the_credentials() {
+    let abs = spawn_fake_abs_auth().await;
+    for (password, expected) in [
+        ("wrong", StatusCode::UNAUTHORIZED),
+        ("too-often", StatusCode::TOO_MANY_REQUESTS),
+        ("old-abs", StatusCode::BAD_GATEWAY),
+    ] {
+        let (status, _) = post_json(&abs, "/api/abs/login", serde_json::json!({"username":"alice","password":password})).await;
+        assert_eq!(status, expected, "{password}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_rotates_tokens() {
+    let abs = spawn_fake_abs_auth().await;
+    let (status, json) = post_json(&abs, "/api/abs/refresh", serde_json::json!({"refresh_token":"refresh-1"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["user"]["accessToken"], "access-2");
+    assert_eq!(json["user"]["refreshToken"], "refresh-2");
+}
+
+/// The client signs the user out on 401, so an unreachable ABS must answer differently
+#[tokio::test]
+async fn refresh_tells_a_dead_session_from_a_dead_abs() {
+    let abs = spawn_fake_abs_auth().await;
+    let body = serde_json::json!({"refresh_token":"expired"});
+    assert_eq!(post_json(&abs, "/api/abs/refresh", body.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_json("http://127.0.0.1:1", "/api/abs/refresh", body).await.0, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn logout_ends_the_abs_session() {
+    let abs = spawn_fake_abs_auth().await;
+    let (status, _) = post_json(&abs, "/api/abs/logout", serde_json::json!({"refresh_token":"refresh-1"})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 // --- WebSocket tests ---

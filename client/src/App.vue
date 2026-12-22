@@ -14,8 +14,9 @@
 </template>
 
 <script setup>
-import { reactive, provide } from 'vue'
+import { provide } from 'vue'
 import { useRouter } from 'vue-router'
+import { auth, logout as endSession } from './api/session.js'
 
 const props = defineProps({
   absBaseUrl: { type: String, default: '' },
@@ -23,33 +24,12 @@ const props = defineProps({
 
 const router = useRouter()
 
-const auth = reactive({
-  token: localStorage.getItem('abs_token') || '',
-  username: localStorage.getItem('abs_username') || '',
-  userId: localStorage.getItem('abs_user_id') || '',
-})
-
-function setAuth(token, username, userId) {
-  auth.token = token
-  auth.username = username
-  auth.userId = userId
-  localStorage.setItem('abs_token', token)
-  localStorage.setItem('abs_username', username)
-  localStorage.setItem('abs_user_id', userId)
+async function logout() {
+  // Leaves an open room first: it still needs the session to save progress
+  await router.push('/')
+  await endSession()
 }
 
-function logout() {
-  auth.token = ''
-  auth.username = ''
-  auth.userId = ''
-  localStorage.removeItem('abs_token')
-  localStorage.removeItem('abs_username')
-  localStorage.removeItem('abs_user_id')
-  router.push('/')
-}
-
-provide('auth', auth)
-provide('setAuth', setAuth)
 provide('ABS_BASE', props.absBaseUrl)
 </script>
 

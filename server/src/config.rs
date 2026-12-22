@@ -2,8 +2,11 @@ use std::env;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Base URL of the Audiobookshelf instance, no trailing slash.
+    /// URL this server reaches Audiobookshelf at, no trailing slash.
     pub abs_base_url: String,
+    /// URL the listeners' browsers stream audio from, no trailing slash. Differs from
+    /// `abs_base_url` when that one only works inside a Docker network.
+    pub abs_public_url: String,
     /// TCP address to listen on (e.g. "0.0.0.0:3456"). Takes precedence over PORT.
     pub bind: String,
     /// Path to the compiled Vue SPA static files.
@@ -22,9 +25,11 @@ impl Config {
                 .map(|p| format!("0.0.0.0:{p}"))
                 .unwrap_or_else(|_| "0.0.0.0:3456".into())
         });
+        let abs_base_url =
+            url_var("ABS_BASE_URL").unwrap_or_else(|| "http://localhost:13378".into());
         Self {
-            abs_base_url: env::var("ABS_BASE_URL")
-                .unwrap_or_else(|_| "http://localhost:13378".into()),
+            abs_public_url: url_var("ABS_PUBLIC_URL").unwrap_or_else(|| abs_base_url.clone()),
+            abs_base_url,
             bind,
             static_dir: env::var("STATIC_DIR").unwrap_or_else(|_| "./static".into()),
             bypass_auth: env::var("BYPASS_AUTH").map(|v| v == "1" || v == "true").unwrap_or(false),
@@ -37,10 +42,17 @@ impl Config {
     pub fn for_test() -> Self {
         Self {
             abs_base_url: "http://abs.test".into(),
+            abs_public_url: "http://abs.test".into(),
             bind: "127.0.0.1:0".into(),
             static_dir: "./static".into(),
             bypass_auth: true,
             cors_origin: None,
         }
     }
+}
+
+/// Compose passes unset variables on as empty strings, so those count as unset too.
+fn url_var(name: &str) -> Option<String> {
+    let url = env::var(name).ok()?.trim().trim_end_matches('/').to_string();
+    (!url.is_empty()).then_some(url)
 }

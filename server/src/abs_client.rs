@@ -23,10 +23,12 @@ impl AbsClient {
         }
     }
 
+    /// `x-return-tokens` asks ABS for the refresh token in the body instead of a cookie
     pub async fn login(&self, username: &str, password: &str) -> Result<AbsLoginResponse> {
         let resp = self
             .client
             .post(format!("{}/login", self.base_url))
+            .header("x-return-tokens", "true")
             .json(&serde_json::json!({ "username": username, "password": password }))
             .send()
             .await?
@@ -34,6 +36,30 @@ impl AbsClient {
             .json::<AbsLoginResponse>()
             .await?;
         Ok(resp)
+    }
+
+    /// Trades a refresh token for a new access token; ABS also replaces the refresh token
+    pub async fn refresh(&self, refresh_token: &str) -> Result<AbsLoginResponse> {
+        let resp = self
+            .client
+            .post(format!("{}/auth/refresh", self.base_url))
+            .header("x-refresh-token", refresh_token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<AbsLoginResponse>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn logout(&self, refresh_token: &str) -> Result<()> {
+        self.client
+            .post(format!("{}/logout", self.base_url))
+            .header("x-refresh-token", refresh_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     pub async fn me(&self, token: &str) -> Result<AbsMeResponse> {

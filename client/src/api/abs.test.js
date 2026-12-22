@@ -7,9 +7,10 @@ import {
   startPlaybackSession,
   syncProgress,
   closeSession,
+  trackUrl,
 } from './abs.js'
+import { auth } from './session.js'
 
-const ABS = 'https://abs.example'
 const TOKEN = 'test-token-123'
 
 function mockFetch(status, body) {
@@ -21,6 +22,7 @@ function mockFetch(status, body) {
 }
 
 beforeEach(() => {
+  Object.assign(auth, { token: TOKEN, refreshToken: 'refresh', tokenExpiresAt: 'Infinity' })
   // Stub localStorage for getDeviceId()
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => 'device-uuid'),
@@ -35,7 +37,7 @@ afterEach(() => {
 
 describe('login', () => {
   it('posts to /api/abs/login with credentials', async () => {
-    const fetchMock = mockFetch(200, { user: { token: 'tok', username: 'alice', id: '1' } })
+    const fetchMock = mockFetch(200, { user: { accessToken: 'tok', refreshToken: 'ref', username: 'alice', id: '1' } })
     vi.stubGlobal('fetch', fetchMock)
 
     const result = await login('alice', 'password')
@@ -47,12 +49,17 @@ describe('login', () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body)
     expect(body.username).toBe('alice')
     expect(body.password).toBe('password')
-    expect(result.user.token).toBe('tok')
+    expect(result.user.accessToken).toBe('tok')
   })
 
   it('throws on non-ok response', async () => {
     vi.stubGlobal('fetch', mockFetch(401, {}))
     await expect(login('bad', 'creds')).rejects.toThrow('Login failed')
+  })
+
+  it('does not blame the password when ABS is unreachable', async () => {
+    vi.stubGlobal('fetch', mockFetch(502, {}))
+    await expect(login('alice', 'password')).rejects.toThrow('Audiobookshelf')
   })
 })
 
@@ -61,7 +68,7 @@ describe('getMe', () => {
     const fetchMock = mockFetch(200, { id: '1', username: 'alice' })
     vi.stubGlobal('fetch', fetchMock)
 
-    await getMe(ABS, TOKEN)
+    await getMe()
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/abs-proxy/api/me',
@@ -73,20 +80,20 @@ describe('getMe', () => {
 describe('getProgress', () => {
   it('returns null on 404', async () => {
     vi.stubGlobal('fetch', mockFetch(404, {}))
-    const result = await getProgress(ABS, TOKEN, 'item-1')
+    const result = await getProgress('item-1')
     expect(result).toBeNull()
   })
 
   it('returns progress object on 200', async () => {
     const progress = { currentTime: 42.0, progress: 0.1 }
     vi.stubGlobal('fetch', mockFetch(200, progress))
-    const result = await getProgress(ABS, TOKEN, 'item-1')
+    const result = await getProgress('item-1')
     expect(result.currentTime).toBe(42.0)
   })
 
   it('throws on other error status', async () => {
     vi.stubGlobal('fetch', mockFetch(500, {}))
-    await expect(getProgress(ABS, TOKEN, 'item-1')).rejects.toThrow('Failed to fetch progress')
+    await expect(getProgress('item-1')).rejects.toThrow('Failed to fetch progress')
   })
 })
 
@@ -95,7 +102,7 @@ describe('createBookmark', () => {
     const fetchMock = mockFetch(200, { time: 60, title: 'pre_party_2026-06-21' })
     vi.stubGlobal('fetch', fetchMock)
 
-    await createBookmark(ABS, TOKEN, 'item-1', 60, 'pre_party_2026-06-21')
+    await createBookmark('item-1', 60, 'pre_party_2026-06-21')
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/abs-proxy/api/me/item/item-1/bookmark',
@@ -111,7 +118,7 @@ describe('createBookmark', () => {
 
   it('throws on failure', async () => {
     vi.stubGlobal('fetch', mockFetch(400, {}))
-    await expect(createBookmark(ABS, TOKEN, 'item-1', 0, 'test')).rejects.toThrow(
+    await expect(createBookmark('item-1', 0, 'test')).rejects.toThrow(
       'Failed to create bookmark'
     )
   })
@@ -123,7 +130,7 @@ describe('startPlaybackSession', () => {
     const fetchMock = mockFetch(200, session)
     vi.stubGlobal('fetch', fetchMock)
 
-    const result = await startPlaybackSession(ABS, TOKEN, 'item-1')
+    const result = await startPlaybackSession('item-1')
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/abs-proxy/api/items/item-1/play',
@@ -133,12 +140,19 @@ describe('startPlaybackSession', () => {
   })
 })
 
+describe('trackUrl', () => {
+  it('uses the tokenless session URL, so playback outlives the access token', () => {
+    expect(trackUrl('https://abs.example', 'sess-1', { index: 2, contentUrl: '/api/items/i/file/9' }))
+      .toBe('https://abs.example/public/session/sess-1/track/2')
+  })
+})
+
 describe('syncProgress', () => {
   it('posts to /api/session/:id/sync', async () => {
     const fetchMock = mockFetch(200, {})
     vi.stubGlobal('fetch', fetchMock)
 
-    await syncProgress(ABS, TOKEN, 'sess-1', 120.5, 10)
+    await syncProgress('sess-1', 120.5, 10)
 
     const body = JSON.parse(fetchMock.mock.calls[0][1].body)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/abs-proxy/api/session/sess-1/sync')
@@ -152,7 +166,7 @@ describe('closeSession', () => {
     const fetchMock = mockFetch(200, {})
     vi.stubGlobal('fetch', fetchMock)
 
-    await closeSession(ABS, TOKEN, 'sess-1', 200.0, 5)
+    await closeSession('sess-1', 200.0, 5)
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/abs-proxy/api/session/sess-1/close')
   })

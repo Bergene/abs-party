@@ -58,6 +58,8 @@ pub fn build_app(config: Config) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .route("/api/abs/login", post(abs_login_proxy))
+        .route("/api/abs/refresh", post(abs_refresh_proxy))
+        .route("/api/abs/logout", post(abs_logout_proxy))
         .route("/api/abs/validate-key", post(abs_validate_key_proxy))
         .nest("/api/abs-proxy", proxy::router())
         .route("/api/config", get(api_config))
@@ -111,12 +113,46 @@ async fn abs_login_proxy(
 ) -> Response {
     match state.abs.login(&body.username, &body.password).await {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => abs_auth_error("login", e),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RefreshTokenBody {
+    refresh_token: String,
+}
+
+async fn abs_refresh_proxy(
+    State(state): State<AppState>,
+    Json(body): Json<RefreshTokenBody>,
+) -> Response {
+    match state.abs.refresh(&body.refresh_token).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => abs_auth_error("token refresh", e),
+    }
+}
+
+async fn abs_logout_proxy(
+    State(state): State<AppState>,
+    Json(body): Json<RefreshTokenBody>,
+) -> Response {
+    match state.abs.logout(&body.refresh_token).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => abs_auth_error("logout", e),
+    }
+}
+
+/// 401 only when ABS itself rejected the credentials (the client then signs out). Anything
+/// else, like ABS being down or answering in an unknown format, must not look like that.
+fn abs_auth_error(what: &str, e: anyhow::Error) -> Response {
+    tracing::warn!("ABS {what} failed: {e:#}");
+    let abs_status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
+    let status = match abs_status.map(|s| s.as_u16()) {
+        Some(401) => StatusCode::UNAUTHORIZED,
+        Some(429) => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -147,6 +183,6 @@ async fn abs_validate_key_proxy(
 
 async fn api_config(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "abs_base_url": state.config.abs_base_url
+        "abs_base_url": state.config.abs_public_url
     }))
 }
