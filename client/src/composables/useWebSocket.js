@@ -1,11 +1,14 @@
 import { ref, onUnmounted } from 'vue'
 
-export function useWebSocket(onMessage) {
+const PING_INTERVAL_MS = 2000
+
+export function useWebSocket(onMessage, onPong) {
   const connected = ref(false)
   let ws = null
   let pingInterval = null
   let rtt = ref(0)
   let pendingPings = {}
+  let pingId = 0
 
   function connect() {
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
@@ -13,7 +16,9 @@ export function useWebSocket(onMessage) {
 
     ws.onopen = () => {
       connected.value = true
-      pingInterval = setInterval(sendPing, 5000)
+      pendingPings = {}
+      sendPing()
+      pingInterval = setInterval(sendPing, PING_INTERVAL_MS)
     }
 
     ws.onclose = () => {
@@ -31,9 +36,10 @@ export function useWebSocket(onMessage) {
 
       if (msg.type === 'pong') {
         const sent = pendingPings[msg.sent_at]
-        if (sent) {
-          rtt.value = Date.now() - sent
+        if (sent !== undefined) {
+          rtt.value = performance.now() - sent
           delete pendingPings[msg.sent_at]
+          onPong?.({ position: msg.position, playing: msg.playing, rtt: rtt.value, sentAt: sent })
         }
         return
       }
@@ -49,9 +55,9 @@ export function useWebSocket(onMessage) {
   }
 
   function sendPing() {
-    const sentAt = Date.now()
-    pendingPings[sentAt] = sentAt
-    send({ type: 'ping', sent_at: sentAt })
+    // The server only echoes `sent_at`, so any number that identifies the ping will do
+    pendingPings[++pingId] = performance.now()
+    send({ type: 'ping', sent_at: pingId })
   }
 
   function disconnect() {

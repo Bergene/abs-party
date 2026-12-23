@@ -43,6 +43,10 @@ export function useAbsPlayer(absBase) {
   // For direct-play multi-track books: all tracks + current index
   let tracks = []
   let trackIndex = 0
+  // Where to go in the track that's being loaded, once it can seek
+  let pendingTime = null
+  let speed = 1
+  let nudge = 0
 
   let syncTimer = null
   let listenedSinceSync = 0
@@ -50,10 +54,13 @@ export function useAbsPlayer(absBase) {
   let currentItemId = null
 
   audio.addEventListener('error', () => { failed.value = true })
-  audio.addEventListener('loadedmetadata', () => { failed.value = false })
+  audio.addEventListener('loadedmetadata', () => {
+    failed.value = false
+    if (pendingTime !== null) audio.currentTime = pendingTime
+    pendingTime = null
+  })
   audio.addEventListener('timeupdate', () => {
-    const offset = tracks[trackIndex]?.startOffset ?? 0
-    currentTime.value = offset + audio.currentTime
+    currentTime.value = position()
   })
   audio.addEventListener('durationchange', () => {
     // Report total book duration from the last track's end
@@ -125,6 +132,17 @@ export function useAbsPlayer(absBase) {
   function loadDirectTrack(track) {
     audio.src = trackUrl(absBase, sessionId.value, track)
     audio.load()
+    applyRate() // load() resets it
+  }
+
+  /** Exact position in the book; the `currentTime` ref is only updated a few times a second */
+  function position() {
+    return (tracks[trackIndex]?.startOffset ?? 0) + (pendingTime ?? audio.currentTime)
+  }
+
+  /** False while the audio at the current position is still loading */
+  function hasData() {
+    return !audio.seeking && audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
   }
 
   async function savePreJoinBookmark(libraryItemId) {
@@ -171,12 +189,12 @@ export function useAbsPlayer(absBase) {
       const inTrackTime = seconds - (tracks[idx]?.startOffset ?? 0)
       if (idx !== trackIndex) {
         trackIndex = idx
+        pendingTime = inTrackTime
         loadDirectTrack(tracks[trackIndex])
-        audio.addEventListener('loadedmetadata', () => {
-          audio.currentTime = inTrackTime
-        }, { once: true })
         // load() stopped the element
         if (isPlaying.value) play()
+      } else if (pendingTime !== null) {
+        pendingTime = inTrackTime
       } else {
         audio.currentTime = inTrackTime
       }
@@ -187,7 +205,19 @@ export function useAbsPlayer(absBase) {
   }
 
   function setSpeed(rate) {
-    audio.playbackRate = rate
+    speed = rate
+    applyRate()
+  }
+
+  /** Play a fraction faster (> 0) or slower (< 0) than the room's speed, to close a gap */
+  function setNudge(fraction) {
+    nudge = fraction
+    applyRate()
+  }
+
+  function applyRate() {
+    const rate = speed * (1 + nudge)
+    if (audio.playbackRate !== rate) audio.playbackRate = rate
   }
 
   function setVolume(v) {
@@ -225,6 +255,7 @@ export function useAbsPlayer(absBase) {
     hls = null
     tracks = []
     trackIndex = 0
+    pendingTime = null
     if (sessionId.value && currentItemId) {
       const time = Math.max(0, currentTime.value)
       const ts = new Date().toISOString().slice(0, 19)
@@ -241,5 +272,5 @@ export function useAbsPlayer(absBase) {
 
   onUnmounted(close)
 
-  return { open, play, pause, seekTo, setSpeed, setVolume, close, currentTime, duration, volume, isPlaying, blocked, failed, audio }
+  return { open, play, pause, seekTo, setSpeed, setNudge, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, audio }
 }

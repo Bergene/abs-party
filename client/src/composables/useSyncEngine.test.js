@@ -4,7 +4,9 @@ import { useSyncEngine } from './useSyncEngine.js'
 
 function makePlayer(initialTime = 0) {
   return {
-    currentTime: ref(initialTime),
+    position: vi.fn(() => initialTime),
+    hasData: vi.fn(() => true),
+    setNudge: vi.fn(),
     isPlaying: ref(false),
     play: vi.fn(),
     pause: vi.fn(),
@@ -64,34 +66,14 @@ describe('useSyncEngine', () => {
     expect(player.setSpeed).toHaveBeenCalledWith(1.5)
   })
 
-  it('sync does not seek when drift is within threshold', () => {
+  it('starts from the buffer when already at the right spot', () => {
     const player = makePlayer(100)
-    const { handleMessage } = useSyncEngine(player, ref(0))
+    const { handleMessage } = useSyncEngine(player, ref(40))
 
-    // 101 vs 100 = 1s drift, below 2.5s threshold
-    handleMessage({ type: 'sync', position: 101 })
+    handleMessage({ type: 'play', position: 100 })
 
     expect(player.seekTo).not.toHaveBeenCalled()
-  })
-
-  it('sync hard-seeks when drift exceeds threshold', () => {
-    const player = makePlayer(100)
-    const { handleMessage } = useSyncEngine(player, ref(0))
-
-    // 107 vs 100 = 7s drift, above 2.5s threshold
-    handleMessage({ type: 'sync', position: 107 })
-
-    expect(player.seekTo).toHaveBeenCalledWith(107)
-  })
-
-  it('sync handles negative drift (guest ahead of host)', () => {
-    const player = makePlayer(110)
-    const { handleMessage } = useSyncEngine(player, ref(0))
-
-    // guest is 10s ahead — should seek back
-    handleMessage({ type: 'sync', position: 100 })
-
-    expect(player.seekTo).toHaveBeenCalledWith(100)
+    expect(player.play).toHaveBeenCalled()
   })
 
   it('unknown message type does nothing', () => {
@@ -103,5 +85,62 @@ describe('useSyncEngine', () => {
 
     expect(player.play).not.toHaveBeenCalled()
     expect(player.seekTo).not.toHaveBeenCalled()
+  })
+})
+
+describe('follow', () => {
+  function setup() {
+    let time = 0
+    const player = makePlayer(100)
+    const onDesync = vi.fn()
+    const { follow } = useSyncEngine(player, ref(0), onDesync, () => time)
+    return { player, onDesync, follow, at: (seconds) => { time = seconds * 1000 } }
+  }
+
+  it('leaves a barely noticeable gap alone', () => {
+    const { player, follow } = setup()
+    follow(100.05)
+    follow(99.95)
+    expect(player.setNudge).not.toHaveBeenCalled()
+    expect(player.seekTo).not.toHaveBeenCalled()
+  })
+
+  it('closes a small gap by speed, until nearly exact', () => {
+    const { player, follow, onDesync } = setup()
+    for (const target of [101, 100.3, 100.04, 100.01]) follow(target)
+    expect(player.setNudge.mock.calls.flat()).toEqual([0.08, 0.03, 0.03, 0])
+    follow(99.7) // ahead of the room
+    expect(player.setNudge).toHaveBeenLastCalledWith(-0.03)
+    expect(player.seekTo).not.toHaveBeenCalled()
+    expect(onDesync).not.toHaveBeenCalled()
+  })
+
+  it('seeks when far off, in either direction', () => {
+    for (const target of [107, 93]) {
+      const { player, follow, onDesync } = setup()
+      follow(target)
+      expect(player.seekTo).toHaveBeenCalledWith(target)
+      expect(onDesync).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('does not interrupt audio that is still loading', () => {
+    const { player, follow } = setup()
+    player.hasData.mockReturnValue(false)
+    follow(200)
+    expect(player.seekTo).not.toHaveBeenCalled()
+    expect(player.setNudge).not.toHaveBeenCalled()
+  })
+
+  it('seeks less and less often when it does not help', () => {
+    const { player, follow, at } = setup()
+    const seeks = []
+    for (let t = 0; t < 200; t += 0.5) {
+      at(t)
+      const before = player.seekTo.mock.calls.length
+      follow(110)
+      if (player.seekTo.mock.calls.length > before) seeks.push(t)
+    }
+    expect(seeks).toEqual([0, 8, 24, 56, 116, 176])
   })
 })

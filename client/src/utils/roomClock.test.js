@@ -45,4 +45,33 @@ describe('createRoomClock', () => {
     now.advance(3000)
     expect(clock.current()).toBe(13)
   })
+
+  it('follows the server clock, trusting the quickest answer most', () => {
+    const now = fakeNow()
+    const clock = createRoomClock(now)
+    clock.set({ position: 100, playing: true })
+    now.advance(10_000)
+    // Our clock ran 0.5s behind the server's
+    clock.observe({ position: 110.48, playing: true, rtt: 40, sentAt: 9960 })
+    expect(clock.current()).toBeCloseTo(110.5)
+    now.advance(2000)
+    // Slow answer whose delay was all on one side: off by 0.4s, so not used
+    clock.observe({ position: 112.5, playing: true, rtt: 800, sentAt: 11_200 })
+    expect(clock.current()).toBeCloseTo(112.5)
+  })
+
+  it('ignores answers from before a seek, and while paused', () => {
+    const now = fakeNow()
+    const clock = createRoomClock(now)
+    clock.set({ position: 0, playing: true })
+    now.advance(5000)
+    clock.set({ position: 300 })
+    now.advance(20)
+    clock.observe({ position: 5, playing: true, rtt: 40, sentAt: 4980 })
+    expect(clock.current()).toBeCloseTo(300.02)
+    clock.set({ playing: false, position: 310 })
+    now.advance(100)
+    clock.observe({ position: 400, playing: true, rtt: 10, sentAt: 5110 })
+    expect(clock.current()).toBe(310)
+  })
 })

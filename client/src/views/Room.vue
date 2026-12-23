@@ -122,6 +122,26 @@
 
           <div class="sidebar-divider"></div>
 
+          <h3>Chapters</h3>
+          <ol ref="chapterList" class="chapter-list">
+            <li v-for="(c, i) in chapters" :key="c.id">
+              <button
+                class="chapter-item"
+                :class="{ current: i === currentChapter }"
+                :aria-current="i === currentChapter || undefined"
+                :title="c.title"
+                :disabled="!canControl"
+                @click="playChapter(c)"
+              >
+                <span class="chapter-title">{{ c.title }}</span>
+                <span class="chapter-time">{{ fmt(c.start) }}</span>
+              </button>
+            </li>
+            <li v-if="chapters.length === 0" class="bookmark-empty">This book has no chapters</li>
+          </ol>
+
+          <div class="sidebar-divider"></div>
+
           <h3>Bookmarks</h3>
           <div class="bookmark-add">
             <input
@@ -189,6 +209,7 @@ import { useWakeLock } from '../composables/useWakeLock.js'
 import { useMediaSession } from '../composables/useMediaSession.js'
 import { shortenTitle } from '../utils/title.js'
 import { createRoomClock } from '../utils/roomClock.js'
+import { currentChapterIndex } from '../utils/chapters.js'
 import { whenPlayable } from '../utils/playable.js'
 import { DEFAULT_ROOM_SETTINGS, loadRoomSettings, saveRoomSettings, normalizeRoomSettings } from '../utils/roomSettings.js'
 import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dismissMobileHint } from '../utils/device.js'
@@ -208,6 +229,8 @@ const buffering = ref(false)
 const participants = ref([])
 const bookmarks = ref([])
 const newBookmarkTitle = ref('')
+const chapters = ref([])
+const chapterList = ref(null)
 const roomState = reactive({ item: null })
 const isHost = ref(isHostMode)
 const roomSettings = reactive({ ...DEFAULT_ROOM_SETTINGS })
@@ -217,7 +240,7 @@ const clock = createRoomClock()
 // True once our ABS session is open and we've seeked to the room — before that, sync
 // messages only update `clock` and the open flow applies them afterwards
 let playerReady = false
-const DRIFT_CHECK_MS = 2000
+const DRIFT_CHECK_MS = 500
 const READY_FALLBACK_MS = 20_000
 
 
@@ -259,19 +282,26 @@ useMediaSession(() => roomState.item, player, {
 const { events: eventLog, addEvent } = useEventLog()
 const { playJoinLeave, playAlert } = useAudioCues(player.volume)
 
-const { connect, send, connected, rtt } = useWebSocket(handleMessage)
-const { handleMessage: applySyncMsg } = useSyncEngine(player, rtt, () => {
+const { connect, send, connected, rtt } = useWebSocket(handleMessage, clock.observe)
+const { handleMessage: applySyncMsg, follow } = useSyncEngine(player, rtt, () => {
   addEvent('Desync detected — correcting…', 'alert')
   playAlert()
 })
 
-// Drift correction: compare against the room clock and hard-seek when too far off
+// Drift correction: compare against the room clock
 const driftTimer = setInterval(() => {
   if (!playerReady || buffering.value || !clock.isPlaying()) return
-  if (!player.isPlaying.value || player.audio.seeking) return
-  applySyncMsg({ type: 'sync', position: clock.current() })
+  if (player.isPlaying.value) follow(clock.current())
 }, DRIFT_CHECK_MS)
 onUnmounted(() => clearInterval(driftTimer))
+
+const currentChapter = computed(() => currentChapterIndex(chapters.value, player.currentTime.value))
+// Keep the current chapter visible in a long list, without scrolling the page itself
+watch([currentChapter, chapters], () => {
+  const list = chapterList.value
+  const item = list?.children[currentChapter.value]
+  if (item) list.scrollTop = item.offsetTop - (list.clientHeight - item.offsetHeight) / 2
+}, { flush: 'post' })
 
 watch(connected, (val, old) => {
   if (old && !val) {
@@ -355,7 +385,8 @@ async function handleMessage(msg) {
     if (preparing.value && auth.token && roomState.item?.id) {
       preparing.value = false
       try {
-        await player.open(roomState.item.id)
+        const session = await player.open(roomState.item.id)
+        chapters.value = session.chapters ?? []
         bookmarkSaved.value = true
         setTimeout(() => { bookmarkSaved.value = false }, 5000)
         await loadBookmarks()
@@ -578,6 +609,13 @@ function seekToBookmark(b) {
   seekRoom(b.time)
 }
 
+// Everyone loads the new spot first and then starts together, also if the room was paused
+function playChapter(chapter) {
+  if (!canControl.value) return
+  send({ type: 'play_intent', position: chapter.start })
+  addEvent(`You jumped to "${chapter.title}"`, 'normal')
+}
+
 function seekRoom(pos) {
   if (!canControl.value) return
   player.seekTo(pos)
@@ -680,6 +718,14 @@ function fmt(s) {
 .setting input { accent-color: #6c5ce7; margin: 0; }
 .setting.readonly { color: #777; cursor: default; }
 .sidebar-divider { border: none; border-top: 1px solid #0f3460; margin: 1rem 0; }
+/* position: relative makes it the offsetParent the scroll position is computed from */
+.chapter-list { list-style: none; padding: 0; margin: 0; max-height: 260px; overflow-y: auto; position: relative; }
+.chapter-item { display: flex; justify-content: space-between; align-items: baseline; gap: 0.4rem; width: 100%; padding: 0.25rem 0.4rem; background: none; border: none; border-radius: 4px; color: #ccc; font: inherit; font-size: 0.8rem; text-align: left; cursor: pointer; }
+.chapter-item:hover:enabled { background: #0f3460; }
+.chapter-item:disabled { cursor: default; }
+.chapter-item.current { background: #0f3460; color: #a29bfe; font-weight: 600; }
+.chapter-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.chapter-time { color: #a29bfe; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .bookmark-add { display: flex; gap: 0.4rem; margin-bottom: 0.6rem; }
 .bookmark-input { flex: 1; min-width: 0; padding: 0.3rem 0.5rem; background: #0f3460; border: 1px solid #1a4a80; border-radius: 4px; color: #fff; font-size: 0.8rem; }
 .bookmark-input::placeholder { color: #555; }
@@ -722,8 +768,9 @@ function fmt(s) {
   .player { gap: 1.1rem; }
   .cover-wrap { width: min(220px, 55vw); height: min(220px, 55vw); }
   .sidebar { width: auto; flex: none; overflow: visible; border-left: none; border-top: 1px solid #0f3460; }
-  .setting, .bookmark-item, .bookmark-input, .btn-bookmark-add { font-size: 0.9rem; }
+  .setting, .chapter-item, .bookmark-item, .bookmark-input, .btn-bookmark-add { font-size: 0.9rem; }
   .bookmark-item { padding: 0.25rem 0; }
+  .chapter-item { padding: 0.5rem 0.4rem; }
   .event-log { padding: 0.35rem 1rem calc(0.35rem + env(safe-area-inset-bottom)); }
 }
 </style>

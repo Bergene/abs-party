@@ -138,7 +138,11 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
                 }
             }
             ClientMessage::Ping { sent_at } => {
-                let _ = tx.send(ServerMessage::Pong { sent_at });
+                let (position, playing) = match current_room {
+                    Some(ref rid) => hub::playback_state(&state.rooms, rid).await,
+                    None => (0.0, false),
+                };
+                let _ = tx.send(ServerMessage::Pong { sent_at, position, playing });
             }
         }
     }

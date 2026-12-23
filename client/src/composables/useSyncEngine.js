@@ -1,21 +1,43 @@
-// Receives sync commands from the server and applies them to the player.
-// Handles latency compensation on play commands using RTT.
-// Drift correction: if we're more than DRIFT_THRESHOLD seconds off, hard-seek.
+// Applies the room's commands to the player and keeps it in step with the room clock.
+// Small gaps are closed by playing slightly faster or slower, which is barely audible;
+// only a big gap is worth the interruption of a seek.
 
-const DRIFT_THRESHOLD = 2.5
+const NUDGE_START = 0.06 // seconds off before we act...
+const NUDGE_STOP = 0.02 // ...and how close is close enough
+const NUDGE_SMALL = 0.03
+const NUDGE_BIG = 0.08
+const NUDGE_BIG_ABOVE = 0.5
+const SEEK_ABOVE = 1.5
+// A seek that didn't help (slow connection) must not be repeated right away: every seek
+// throws away loaded audio, so the listener would only hear snippets
+const SEEK_WAIT_MIN_MS = 8_000
+const SEEK_WAIT_MAX_MS = 60_000
+// Close enough to start from what's already buffered
+const START_TOLERANCE = 0.3
 
-export function useSyncEngine(player, rtt, onDesync) {
+export function useSyncEngine(player, rtt, onDesync, now = () => performance.now()) {
+  let nudge = 0
+  let lastSeekAt = -Infinity
+  let seekWait = SEEK_WAIT_MIN_MS
+
+  function setNudge(value) {
+    nudge = value
+    player.setNudge(value)
+  }
+
   function handleMessage(msg) {
     switch (msg.type) {
       case 'play': {
         // Compensate for network latency: advance position by half RTT
         const latencyOffset = (rtt.value || 0) / 2000
         const targetPosition = msg.position + latencyOffset
-        player.seekTo(targetPosition)
+        setNudge(0)
+        if (Math.abs(targetPosition - player.position()) > START_TOLERANCE) player.seekTo(targetPosition)
         player.play()
         break
       }
       case 'pause':
+        setNudge(0)
         player.seekTo(msg.position)
         player.pause()
         break
@@ -25,16 +47,35 @@ export function useSyncEngine(player, rtt, onDesync) {
       case 'speed':
         player.setSpeed(msg.rate)
         break
-      case 'sync': {
-        const drift = Math.abs(player.currentTime.value - msg.position)
-        if (drift > DRIFT_THRESHOLD) {
-          player.seekTo(msg.position)
-          onDesync?.()
-        }
-        break
-      }
     }
   }
 
-  return { handleMessage }
+  /** Call regularly during playback with the position the room is at right now. */
+  function follow(target) {
+    // Still loading: seeking again would only start that over
+    if (!player.hasData()) return
+    const gap = target - player.position()
+    const off = Math.abs(gap)
+
+    if (off > SEEK_ABOVE) {
+      const sinceSeek = now() - lastSeekAt
+      if (sinceSeek >= seekWait) {
+        seekWait = sinceSeek < seekWait * 2 ? Math.min(seekWait * 2, SEEK_WAIT_MAX_MS) : SEEK_WAIT_MIN_MS
+        lastSeekAt = now()
+        setNudge(0)
+        player.seekTo(target)
+        onDesync?.()
+        return
+      }
+    }
+
+    const keepGoing = nudge !== 0 && Math.sign(nudge) === Math.sign(gap) && off > NUDGE_STOP
+    if (keepGoing || off > NUDGE_START) {
+      setNudge(Math.sign(gap) * (off > NUDGE_BIG_ABOVE ? NUDGE_BIG : NUDGE_SMALL))
+    } else if (nudge !== 0) {
+      setNudge(0)
+    }
+  }
+
+  return { handleMessage, follow }
 }

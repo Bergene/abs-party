@@ -142,6 +142,13 @@ pub async fn join_room(
     Ok(())
 }
 
+/// Current position and whether the room is playing
+pub async fn playback_state(rooms: &RoomMap, room_id: &str) -> (f64, bool) {
+    let Some(arc) = rooms.get(room_id).map(|r| r.clone()) else { return (0.0, false) };
+    let room = arc.lock().await;
+    (room.estimated_position(), room.playing)
+}
+
 pub async fn handle_play_intent(rooms: &RoomMap, room_id: &str, sender_id: Uuid, position: f64) {
     if !position.is_finite() || position < 0.0 { return; }
     if let Some(arc) = rooms.get(room_id).map(|r| r.clone()) {
@@ -347,6 +354,21 @@ mod tests {
         tokio::time::sleep(READY_TIMEOUT * 2).await;
         let arc = rooms.get("testroom").unwrap().clone();
         assert!(!arc.lock().await.playing);
+    }
+
+    #[tokio::test]
+    async fn playback_state_follows_the_running_room() {
+        let rooms = new_room_map();
+        let (host, _rx) = make_participant("Alice");
+        let host_id = host.id;
+        create_room(&rooms, "testroom".into(), make_item(), 10.0, host, RoomSettings::default()).await.unwrap();
+        assert_eq!(playback_state(&rooms, "testroom").await, (10.0, false));
+        handle_play_intent(&rooms, "testroom", host_id, 42.0).await;
+        handle_ready(&rooms, "testroom", host_id).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (position, playing) = playback_state(&rooms, "testroom").await;
+        assert!(playing && position > 42.0 && position < 45.0);
+        assert_eq!(playback_state(&rooms, "gone1234").await, (0.0, false));
     }
 
     #[tokio::test]

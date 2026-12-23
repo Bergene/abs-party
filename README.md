@@ -103,8 +103,9 @@ sudo systemctl enable --now abs-party
 
 - **Log in with your ABS account.** The party server forwards the login to ABS; there are no separate accounts. The browser keeps the ABS tokens and renews them as needed.
 - **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server only relays audio for books that ABS has to transcode.
-- **The party server is a sync bus.** A WebSocket per listener relays play/pause/seek; play waits until everyone has buffered, and each listener corrects itself if it drifts more than 2.5s from the room.
+- **The party server is a sync bus.** A WebSocket per listener relays play/pause/seek; play waits until everyone has buffered, and each listener keeps itself in step with the room: small gaps by playing very slightly faster or slower, gaps over 1.5s by jumping.
 - **ABS API calls go through a reverse proxy** (`/api/abs-proxy/*`) to avoid CORS. Only an allowlist of read and playback-session endpoints is forwarded.
+- **Chapters:** the room sidebar lists the book's chapters. Clicking one takes everyone there and starts playing once all have loaded it.
 - **Safety bookmarks:** when you open a room, your own ABS position is saved as a bookmark (`pre_party_<datetime>`); clicking Leave saves another (`leave_<datetime>`). The room sidebar lists your bookmarks for the book; clicking one seeks everyone there.
 - **Who controls playback:** by default *everyone* in the room can play, pause and seek, and it applies to all listeners. The host can restrict this to themselves.
 - **The host** is whoever created the room. If they leave or lose their connection, the longest-present listener becomes host and keeps it (reconnecting doesn't give it back).

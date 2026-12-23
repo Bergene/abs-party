@@ -38,7 +38,7 @@ Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allo
 
 - The server keeps the authoritative `position`, `playing` and `speed` for each room and extrapolates the position while playing.
 - **Play is two-phase (ready-check):** a `play_intent` makes everyone pause, seek and buffer; each client replies `ready` once its session is open and the audio has data (`utils/playable.js`, 20s fallback); once all have replied, or after 25s, the server broadcasts `play`.
-- **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, and every 2s hard-seeks if it is more than 2.5s off. (The server never sends `sync`.)
+- **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, re-aligned with the server's clock by the position in every `pong` (each 2s; the quickest recent round trip counts). Twice a second `useSyncEngine.follow()` compares the player with it: a gap over 60 ms is closed by playing 3–8% faster or slower, over 1.5s by a seek. It never seeks while audio is still loading, and waits longer after each seek that didn't help (8–60s); otherwise a slow connection only ever plays snippets. (The server never sends `sync`.)
 - **Autoplay:** a browser may refuse `play()` without a user gesture (e.g. a guest opened the invite link directly). The player sets `blocked` and the room shows a "tap to listen along" button that resumes locally only.
 - `pause`/`seek` are applied immediately and sent to everyone except the sender. A `seek` (or `pause`) while a ready-check is pending cancels that play; the play button has to be pressed again.
 - **Host** = room creator; on leave, host passes to the next participant in join order (`host_changed`).
@@ -94,7 +94,7 @@ control_denied     { position, playing }       // only to the rejected sender
 participant_joined { name }
 participant_left   { name }
 host_changed       { name }
-pong               { sent_at }
+pong               { sent_at, position, playing }
 error              { message }                 // client treats as fatal
 ```
 

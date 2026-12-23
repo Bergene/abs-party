@@ -92,6 +92,9 @@ pub enum ServerMessage {
     },
     Pong {
         sent_at: u64,
+        /// Where the room is right now, so clients can follow the server's clock
+        position: f64,
+        playing: bool,
     },
     ParticipantJoined {
         name: String,
@@ -266,7 +269,7 @@ mod tests {
 
     #[test]
     fn server_message_pong_serializes() {
-        let msg = ServerMessage::Pong { sent_at: 42 };
+        let msg = ServerMessage::Pong { sent_at: 42, position: 1.5, playing: true };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""type":"pong""#));
         assert!(json.contains(r#""sent_at":42"#));
