@@ -4,6 +4,7 @@ import {
   getMe,
   getProgress,
   createBookmark,
+  getBooksInProgress,
   startPlaybackSession,
   syncProgress,
   closeSession,
@@ -200,5 +201,22 @@ describe('validate-key proxy (integration shape)', () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body)
     expect(body.api_key).toBe('the-key')
     expect(data.user.username).toBe('alice')
+  })
+})
+
+describe('getBooksInProgress', () => {
+  it('lists books with their progress, without podcasts', async () => {
+    const item = (id, mediaType) => ({ id, mediaType, media: { coverPath: '/x', metadata: { title: `Title ${id}` } } })
+    vi.stubGlobal('fetch', vi.fn(async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => url.includes('items-in-progress')
+        ? { libraryItems: [item('b', 'book'), item('p', 'podcast'), item('a', 'book')] }
+        : { mediaProgress: [{ libraryItemId: 'b', progress: 0.25 }] },
+    })))
+    expect(await getBooksInProgress()).toEqual([
+      { id: 'b', title: 'Title b', hasCover: true, progress: 0.25 },
+      { id: 'a', title: 'Title a', hasCover: true, progress: 0 },
+    ])
   })
 })

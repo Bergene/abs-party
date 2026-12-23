@@ -1,6 +1,6 @@
 import { ref, onUnmounted } from 'vue'
 import Hls from 'hls.js'
-import { isVbrMp3 } from '../utils/vbr.js'
+import { averageRate, toAudioTime, toFileTime } from '../utils/timeline.js'
 import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl, exactTrackUrl, prepareExactTrack } from '../api/abs.js'
 
 const SYNC_INTERVAL_MS = 10_000
@@ -46,9 +46,10 @@ export function useAbsPlayer(absBase) {
   // For direct-play multi-track books: all tracks + current index
   let tracks = []
   let trackIndex = 0
-  // Where to go in the track that's being loaded, once it can seek
+  // Where to go in the track that's being loaded, once it can seek (in file time)
   let pendingTime = null
-  // Track index -> whether the party server has an exact version of that (VBR MP3) track
+  // Track index -> { timeline } if the party server has an exact version of it, null if the
+  // ordinary one is fine
   const exactTracks = new Map()
   let loadId = 0
   // Seconds this device plays ahead of the room, to make up for slow speakers
@@ -65,8 +66,8 @@ export function useAbsPlayer(absBase) {
     const track = tracks[trackIndex]
     if (track && exactTracks.get(track.index)) {
       // This browser can't play the exact version: use the ordinary one
-      exactTracks.set(track.index, false)
-      pendingTime ??= audio.currentTime
+      pendingTime = fileTime()
+      exactTracks.set(track.index, null)
       loadDirectTrack(track)
       if (isPlaying.value) play()
       return
@@ -75,7 +76,7 @@ export function useAbsPlayer(absBase) {
   })
   audio.addEventListener('loadedmetadata', () => {
     failed.value = false
-    if (pendingTime !== null) audio.currentTime = pendingTime
+    if (pendingTime !== null) audio.currentTime = toAudioTime(timelineOf(tracks[trackIndex]), pendingTime)
     pendingTime = null
   })
   audio.addEventListener('timeupdate', () => {
@@ -150,7 +151,7 @@ export function useAbsPlayer(absBase) {
 
   function loadDirectTrack(track) {
     const id = ++loadId
-    if (isVbrMp3(track) && !exactTracks.has(track.index)) {
+    if (mayNeedIndex(track) && !exactTracks.has(track.index)) {
       // Not audio we could play in the meantime
       pendingTime ??= 0
       audio.removeAttribute('src')
@@ -172,7 +173,12 @@ export function useAbsPlayer(absBase) {
     audio.load()
     applyRate() // load() resets it
     const next = tracks[trackIndex + 1]
-    if (next && isVbrMp3(next) && !exactTracks.has(next.index)) prepareTrack(next)
+    if (next && mayNeedIndex(next) && !exactTracks.has(next.index)) prepareTrack(next)
+  }
+
+  /** Kinds of files that browsers can disagree about; the party server has a look at them */
+  function mayNeedIndex(track) {
+    return track.codec === 'mp3' || track.mimeType === 'audio/mp4'
   }
 
   async function prepareTrack(track) {
@@ -181,9 +187,18 @@ export function useAbsPlayer(absBase) {
     if (session === sessionId.value) exactTracks.set(track.index, exact)
   }
 
+  function timelineOf(track) {
+    return exactTracks.get(track?.index)?.timeline
+  }
+
+  /** Position in the current track, in the times that ABS uses */
+  function fileTime() {
+    return pendingTime ?? toFileTime(timelineOf(tracks[trackIndex]), audio.currentTime)
+  }
+
   /** Exact position in the book; the `currentTime` ref is only updated a few times a second */
   function position() {
-    const played = (tracks[trackIndex]?.startOffset ?? 0) + (pendingTime ?? audio.currentTime)
+    const played = (tracks[trackIndex]?.startOffset ?? 0) + fileTime()
     return Math.max(0, played - ahead)
   }
 
@@ -229,7 +244,7 @@ export function useAbsPlayer(absBase) {
     const seconds = Math.max(0, position + ahead)
     if (hls) {
       audio.currentTime = seconds
-    } else if (tracks.length > 1) {
+    } else if (tracks.length > 0) {
       // Find which track contains this absolute position
       let idx = 0
       for (let i = 0; i < tracks.length; i++) {
@@ -249,7 +264,7 @@ export function useAbsPlayer(absBase) {
       } else if (pendingTime !== null) {
         pendingTime = inTrackTime
       } else {
-        audio.currentTime = inTrackTime
+        audio.currentTime = toAudioTime(timelineOf(tracks[idx]), inTrackTime)
       }
     } else {
       audio.currentTime = seconds
@@ -269,7 +284,7 @@ export function useAbsPlayer(absBase) {
   }
 
   function applyRate() {
-    const rate = speed * (1 + nudge) * NORMAL_RATE
+    const rate = speed * (1 + nudge) * NORMAL_RATE * averageRate(timelineOf(tracks[trackIndex]))
     // Stretching sound to keep its pitch is audible in Chromium, the pitch of a 1-3% change
     // hardly is. A real speed setting does need it.
     audio.preservesPitch = speed !== 1
@@ -304,28 +319,41 @@ export function useAbsPlayer(absBase) {
     }, SYNC_INTERVAL_MS)
   }
 
+  /** Saves the position and ends the ABS session; another book can be opened after that */
   async function close() {
     clearInterval(syncTimer)
     audio.pause()
+    const closing = sessionId.value
+    const item = currentItemId
+    const time = Math.max(0, currentTime.value)
+    const listened = listenedSinceSync
+
+    sessionId.value = null
+    listenedSinceSync = 0
+    loadId++ // a track still being prepared must not start
     hls?.destroy()
     hls = null
     tracks = []
     trackIndex = 0
     pendingTime = null
-    loadId++ // a track still being prepared must not start
     exactTracks.clear()
-    if (sessionId.value && currentItemId) {
-      const time = Math.max(0, currentTime.value)
+    audio.removeAttribute('src')
+    audio.load()
+    isPlaying.value = false
+    blocked.value = false
+    failed.value = false
+    currentTime.value = 0
+    duration.value = 0
+
+    if (closing && item) {
       const ts = new Date().toISOString().slice(0, 19)
       try {
-        await createBookmark(currentItemId, time, `leave_${ts}`)
+        await createBookmark(item, time, `leave_${ts}`)
       } catch {}
       try {
-        await closeSession(sessionId.value, time, listenedSinceSync)
+        await closeSession(closing, time, listened)
       } catch {}
     }
-    sessionId.value = null
-    isPlaying.value = false
   }
 
   onUnmounted(close)

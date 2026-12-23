@@ -5,6 +5,9 @@ const STORAGE_KEY = 'absPartyRoomSettings'
 export const DEFAULT_ROOM_SETTINGS = Object.freeze({
   host_only_controls: false,
   pause_on_join_leave: true,
+  chapter_progress: true, // progress bar covers the chapter instead of the book
+  skip_back: 10, // seconds
+  skip_forward: 10,
 })
 
 export function loadRoomSettings() {
@@ -27,7 +30,10 @@ export function saveRoomSettings(settings) {
 export function normalizeRoomSettings(settings) {
   const out = { ...DEFAULT_ROOM_SETTINGS }
   for (const key of Object.keys(DEFAULT_ROOM_SETTINGS)) {
-    if (typeof settings?.[key] === 'boolean') out[key] = settings[key]
+    const value = settings?.[key]
+    if (typeof value !== typeof out[key]) continue
+    // Same limits as the server
+    out[key] = typeof value === 'number' ? Math.min(600, Math.max(1, Math.round(value) || 1)) : value
   }
   return out
 }

@@ -20,13 +20,13 @@ describe('roomSettings', () => {
 
   it('recalls the last saved settings', () => {
     saveRoomSettings({ host_only_controls: true, pause_on_join_leave: false })
-    expect(loadRoomSettings()).toEqual({ host_only_controls: true, pause_on_join_leave: false })
+    expect(loadRoomSettings()).toMatchObject({ host_only_controls: true, pause_on_join_leave: false })
   })
 
   it('later saves overwrite earlier ones', () => {
     saveRoomSettings({ host_only_controls: true, pause_on_join_leave: false })
     saveRoomSettings({ host_only_controls: false, pause_on_join_leave: false })
-    expect(loadRoomSettings()).toEqual({ host_only_controls: false, pause_on_join_leave: false })
+    expect(loadRoomSettings()).toMatchObject({ host_only_controls: false, pause_on_join_leave: false })
   })
 
   it('falls back to defaults on corrupt storage', () => {
@@ -35,8 +35,8 @@ describe('roomSettings', () => {
   })
 
   it('fills missing keys with defaults and drops unknown or mistyped ones', () => {
-    expect(normalizeRoomSettings({ host_only_controls: true, pause_on_join_leave: 'no', extra: 1 }))
-      .toEqual({ host_only_controls: true, pause_on_join_leave: true })
+    expect(normalizeRoomSettings({ host_only_controls: true, pause_on_join_leave: 'no', skip_back: 0, skip_forward: 45, extra: 1 }))
+      .toEqual({ ...DEFAULT_ROOM_SETTINGS, host_only_controls: true, skip_back: 1, skip_forward: 45 })
   })
 
   it('returns a fresh object so callers cannot mutate the defaults', () => {

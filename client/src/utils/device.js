@@ -6,7 +6,6 @@ const MOBILE_HINT_KEY = 'absPartyMobileHintDismissed'
 // What the settings dialog offers under "This device", besides keeping the screen on
 const PREFS_KEY = 'absPartyDevicePrefs'
 const DEFAULT_PREFS = {
-  chapterProgress: false, // progress bar covers the chapter instead of the book
   showLog: true,
   audioTiming: 0, // ms to play ahead of the room, to make up for slow speakers
 }

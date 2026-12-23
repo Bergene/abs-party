@@ -4,6 +4,7 @@ pub mod exact_audio;
 pub mod hub;
 pub mod models;
 pub mod mp3;
+pub mod mp4;
 pub mod proxy;
 pub mod room;
 pub mod ws_handler;

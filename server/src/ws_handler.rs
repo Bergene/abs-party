@@ -64,6 +64,15 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
 
                 let participant = Participant { id: participant_id, name: me.username.clone(), abs_token, abs_username: me.username, tx: tx.clone() };
 
+                let rid = match hub::room_code(&rid) {
+                    Ok(code) => code,
+                    Err(e) => { let _ = tx.send(ServerMessage::Error { message: e }); continue; }
+                };
+                if !state.rooms.contains_key(&rid) {
+                    let _ = tx.send(ServerMessage::BookNeeded { message: String::new() });
+                    continue;
+                }
+
                 match hub::join_room(&state.rooms, &rid, participant).await {
                     Ok(()) => current_room = Some(rid),
                     Err(e) => { let _ = tx.send(ServerMessage::Error { message: e }); }
@@ -76,15 +85,25 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
                     Err(e) => { let _ = tx.send(ServerMessage::Error { message: e }); continue; }
                 };
 
+                let room_id = match hub::room_code(&room_id) {
+                    Ok(code) => code,
+                    Err(e) => { let _ = tx.send(ServerMessage::Error { message: e }); continue; }
+                };
+                // Open already, whatever book it's playing by now: just join
+                if state.rooms.contains_key(&room_id) {
+                    let participant = Participant { id: participant_id, name: me.username.clone(), abs_token, abs_username: me.username, tx: tx.clone() };
+                    match hub::join_room(&state.rooms, &room_id, participant).await {
+                        Ok(()) => current_room = Some(room_id),
+                        Err(e) => { let _ = tx.send(ServerMessage::Error { message: e }); }
+                    }
+                    continue;
+                }
+
                 // Item details and the start position (host's progress) come from ABS, not the
                 // client, so guests see what's really playing and never join at a stale 0:00
-                let (item, start_position) = match state.abs.item(&abs_token, item_id).await {
-                    Ok((item, start)) => (ItemInfo { title: clip(item.title), author: clip(item.author), ..item }, start),
-                    Err(e) => {
-                        tracing::warn!("create_room: item {item_id} lookup failed: {e:#}");
-                        let _ = tx.send(ServerMessage::Error { message: "Could not load this item from ABS".into() });
-                        continue;
-                    }
+                let (item, start_position) = match load_item(&state.abs, &abs_token, item_id).await {
+                    Ok(found) => found,
+                    Err(message) => { let _ = tx.send(ServerMessage::BookNeeded { message }); continue; }
                 };
                 let participant = Participant { id: participant_id, name: me.username.clone(), abs_token, abs_username: me.username, tx: tx.clone() };
 
@@ -103,6 +122,17 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
                     }
                     Err(e) => {
                         let _ = tx.send(ServerMessage::Error { message: e });
+                    }
+                }
+            }
+
+            ClientMessage::ChangeItem { abs_token, item_id } => {
+                if let Some(ref rid) = current_room {
+                    match load_item(&state.abs, &abs_token, item_id).await {
+                        Ok((item, start)) => {
+                            hub::handle_change_item(&state.rooms, rid, participant_id, item, start).await;
+                        }
+                        Err(message) => { let _ = tx.send(ServerMessage::BookNeeded { message }); }
                     }
                 }
             }
@@ -149,6 +179,17 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
 
     if let Some(rid) = current_room {
         hub::leave_room(&state.rooms, &rid, participant_id).await;
+    }
+}
+
+/// The item, and where the owner of `token` would continue with it
+async fn load_item(abs: &AbsClient, token: &str, item_id: Uuid) -> Result<(ItemInfo, f64), String> {
+    match abs.item(token, item_id).await {
+        Ok((item, start)) => Ok((ItemInfo { title: clip(item.title), author: clip(item.author), ..item }, start)),
+        Err(e) => {
+            tracing::warn!("item {item_id} lookup failed: {e:#}");
+            Err("Could not load this book from Audiobookshelf. Your account may not have access to it.".into())
+        }
     }
 }
 

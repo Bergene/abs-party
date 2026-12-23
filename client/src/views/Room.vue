@@ -15,8 +15,9 @@
         </div>
         <div class="room-code">
           Room: <strong>{{ roomId }}</strong>
-          <button class="btn-copy" @click="copyLink" title="Copy invite link">📋</button>
+          <button class="btn-copy" @click="copyLink" title="Copy invite link">{{ copied ? '✅ Link copied' : '📋' }}</button>
         </div>
+        <button class="btn-header" :disabled="!mayControl" @click="showPicker = true">📖 Change book</button>
         <button v-if="chapters.length > 0" class="btn-header" :aria-pressed="prefs.showChapters" @click="toggleChapters">☰ Chapters</button>
         <button class="btn-header" @click="showSettings = true">⚙ Settings</button>
         <button class="btn-leave" @click="leaveRoom">Leave</button>
@@ -48,6 +49,8 @@
           <div v-if="bookmarkSaved" class="notice">
             ✅ Bookmark saved at your previous position — you can restore it from the ABS bookmarks panel.
           </div>
+          <div v-if="notice" class="notice notice-info">{{ notice }}</div>
+          <div v-if="bookError" class="audio-error">{{ bookError }}</div>
           <div v-if="preparing" class="status">Opening playback session…</div>
 
           <div v-else class="player">
@@ -64,30 +67,26 @@
             <div v-if="chapters[currentChapter]" class="now-chapter">{{ chapters[currentChapter].title }}</div>
 
             <!-- Progress bar: the book, or just the current chapter -->
-            <div class="progress-wrap">
-              <span class="time">{{ fmt(player.currentTime.value - bar.start) }}</span>
-              <input
-                type="range"
-                class="progress"
-                :aria-label="prefs.chapterProgress ? 'Position in the chapter' : 'Position in the book'"
-                :value="player.currentTime.value - bar.start"
-                :max="bar.end - bar.start || 1"
-                step="1"
-                :disabled="!canControl"
-                @input="onSeek"
-              />
-              <span class="time">{{ fmt(bar.end - bar.start) }}</span>
-            </div>
+            <ProgressBar
+              :span="bar"
+              :time="player.currentTime.value"
+              :in-chapter="bar.inChapter"
+              :chapters="chapters"
+              :disabled="!canControl"
+              @seek="seekRoom"
+            />
 
             <!-- Controls -->
             <div class="controls">
-              <button class="ctrl-btn" :disabled="!canControl" @click="skip(-10)">-10s</button>
+              <button v-if="chapters.length > 0" class="ctrl-btn" title="Previous chapter" aria-label="Previous chapter" :disabled="!canControl" @click="stepChapter(-1)">⏮</button>
+              <button class="ctrl-btn" :disabled="!canControl" @click="skip(-roomSettings.skip_back)">-{{ roomSettings.skip_back }}s</button>
               <button class="ctrl-btn play-btn" :class="{ buffering: buffering }" :disabled="!canControl" @click="togglePlay">
                 {{ buffering ? '⏳' : player.isPlaying.value ? '⏸' : '▶' }}
               </button>
-              <button class="ctrl-btn" :disabled="!canControl" @click="skip(10)">+10s</button>
+              <button class="ctrl-btn" :disabled="!canControl" @click="skip(roomSettings.skip_forward)">+{{ roomSettings.skip_forward }}s</button>
+              <button v-if="chapters.length > 0" class="ctrl-btn" title="Next chapter" aria-label="Next chapter" :disabled="!canControl || currentChapter >= chapters.length - 1" @click="stepChapter(1)">⏭</button>
             </div>
-            <div v-if="!canControl" class="locked-notice">🔒 Only the host can control playback</div>
+            <div v-if="!mayControl" class="locked-notice">🔒 Only the host can control playback</div>
             <div v-if="buffering" class="buffering-notice">Buffering…</div>
             <div v-if="player.failed.value" class="audio-error">
               Can't load the audio. Your browser needs to reach Audiobookshelf at {{ absBase }}
@@ -170,11 +169,24 @@
         :device="prefs"
         :keep-awake="keepAwake"
         :wake-lock-supported="wakeLock.supported"
+        :behind="player.isPlaying.value ? behind : null"
         @room="updateSetting"
         @device="setPref"
         @keep-awake="setKeepAwake"
         @close="showSettings = false"
       />
+
+      <dialog v-if="showPicker" ref="pickerDialog" class="book-dialog" aria-label="Change book" @close="showPicker = false">
+        <header>
+          <h2>Change book for everyone</h2>
+          <button class="btn-header" @click="pickerDialog.close()">Cancel</button>
+        </header>
+        <div class="book-dialog-body"><BookBrowser @pick="b => { pickedBook = b }" /></div>
+        <footer v-if="pickedBook">
+          <span>Switch everyone to "{{ pickedBook.title }}"?</span>
+          <button class="btn-confirm" @click="changeBook">Change book</button>
+        </footer>
+      </dialog>
 
       <!-- Event log -->
       <div v-if="prefs.showLog" ref="logBox" class="event-log">
@@ -190,6 +202,8 @@
 <script setup>
 import { ref, reactive, computed, inject, nextTick, onMounted, onUnmounted, watch, watchEffect } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import BookBrowser from '../components/BookBrowser.vue'
+import ProgressBar from '../components/ProgressBar.vue'
 import SettingsDialog from '../components/SettingsDialog.vue'
 import { useWebSocket } from '../composables/useWebSocket.js'
 import { useAbsPlayer } from '../composables/useAbsPlayer.js'
@@ -203,6 +217,7 @@ import { useMediaSession } from '../composables/useMediaSession.js'
 import { defaultBookmarkTitle, shortenTitle } from '../utils/title.js'
 import { createRoomClock } from '../utils/roomClock.js'
 import { chapterSpan, currentChapterIndex } from '../utils/chapters.js'
+import { fmt } from '../utils/time.js'
 import { whenPlayable } from '../utils/playable.js'
 import { DEFAULT_ROOM_SETTINGS, loadRoomSettings, saveRoomSettings, normalizeRoomSettings } from '../utils/roomSettings.js'
 import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dismissMobileHint, loadDevicePrefs, saveDevicePrefs } from '../utils/device.js'
@@ -212,7 +227,10 @@ const router = useRouter()
 const absBase = inject('ABS_BASE')
 
 const roomId = ref(route.params.id)
-const isHostMode = route.query.host === 'true'  // constant: this tab intends to act as room creator
+// What to open the room with if it isn't open yet; invite links contain it
+const linkedBook = route.query.book
+// The user just picked that book themselves, as opposed to following a link
+const pickedHere = Boolean(history.state?.picked)
 const displayName = computed(() => auth.username)
 
 const fatalError = ref('')
@@ -227,15 +245,23 @@ const chapterList = ref(null)
 const chapterPanel = ref(null)
 const logBox = ref(null)
 const showSettings = ref(false)
+const showPicker = ref(false)
+const pickerDialog = ref(null)
+const pickedBook = ref(null)
+const notice = ref('')
+const copied = ref(false)
+// Why this listener can't hear the room's book
+const bookError = ref('')
 const roomState = reactive({ item: null })
-const isHost = ref(isHostMode)
+const isHost = ref(false)
 const roomSettings = reactive({ ...DEFAULT_ROOM_SETTINGS })
-const canControl = computed(() => isHost.value || !roomSettings.host_only_controls)
+const mayControl = computed(() => isHost.value || !roomSettings.host_only_controls)
+const canControl = computed(() => mayControl.value && playerReady.value)
 // Where the room should be right now, per the server's last word (see utils/roomClock.js)
 const clock = createRoomClock()
 // True once our ABS session is open and we've seeked to the room — before that, sync
 // messages only update `clock` and the open flow applies them afterwards
-let playerReady = false
+const playerReady = ref(false)
 const DRIFT_CHECK_MS = 500
 const READY_FALLBACK_MS = 20_000
 
@@ -273,7 +299,8 @@ useMediaSession(() => roomState.item, player, {
     else if (!player.isPlaying.value) togglePlay()
   },
   pause: () => { if (player.isPlaying.value) togglePlay() },
-  skip,
+  skipBack: () => skip(-roomSettings.skip_back),
+  skipForward: () => skip(roomSettings.skip_forward),
   seekTo: seekRoom,
 })
 
@@ -281,29 +308,36 @@ const { events: eventLog, addEvent } = useEventLog()
 const { playJoinLeave, playAlert } = useAudioCues(player.volume)
 
 const { connect, send, connected, rtt } = useWebSocket(handleMessage, clock.observe)
-const { handleMessage: applySyncMsg, follow } = useSyncEngine(player, rtt, () => {
+const { handleMessage: applySyncMsg, follow, behind } = useSyncEngine(player, rtt, () => {
   addEvent('Desync detected — correcting…', 'alert')
   playAlert()
 })
 
 // Drift correction: compare against the room clock
 const driftTimer = setInterval(() => {
-  if (!playerReady || buffering.value || !clock.isPlaying()) return
+  if (!playerReady.value || buffering.value || !clock.isPlaying()) return
   if (player.isPlaying.value) follow(clock.current())
 }, DRIFT_CHECK_MS)
 onUnmounted(() => clearInterval(driftTimer))
 
 const currentChapter = computed(() => currentChapterIndex(chapters.value, player.currentTime.value))
 // The part of the book the progress bar covers
-const bar = computed(() =>
-  (prefs.chapterProgress && chapterSpan(chapters.value, currentChapter.value, player.duration.value))
-    || { start: 0, end: player.duration.value })
+const bar = computed(() => {
+  const chapter = roomSettings.chapter_progress
+    && chapterSpan(chapters.value, currentChapter.value, player.duration.value)
+  return chapter ? { ...chapter, inChapter: true } : { start: 0, end: player.duration.value, inChapter: false }
+})
 // Keep the current chapter visible in a long list, without scrolling the page itself
 watch([currentChapter, chapters, () => prefs.showChapters], () => {
   const list = chapterList.value
   const item = list?.children[currentChapter.value]
   if (item) list.scrollTop = item.offsetTop - (list.clientHeight - item.offsetHeight) / 2
 }, { flush: 'post' })
+
+watch(pickerDialog, (dialog) => {
+  pickedBook.value = null
+  dialog?.showModal()
+})
 
 watch([eventLog, logBox], () => {
   if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
@@ -318,7 +352,7 @@ watch(connected, (val, old) => {
     if (hasConnectedOnce) {
       addEvent('Reconnected', 'normal')
       playAlert()
-      rejoinRoom()
+      enterRoom()
     }
     hasConnectedOnce = true
   }
@@ -326,12 +360,7 @@ watch(connected, (val, old) => {
 
 onMounted(async () => {
   if (!auth.token) {
-    fatalError.value = 'You must be signed in to join a room.'
-    return
-  }
-
-  if (isHostMode && !route.query.itemId) {
-    fatalError.value = 'No book selected. Please go back and pick a book from the library first.'
+    signIn()
     return
   }
 
@@ -352,27 +381,12 @@ onMounted(async () => {
     return
   }
 
-  const token = await roomToken()
-  if (!token) return
-  if (isHostMode) {
-    send({
-      type: 'create_room',
-      room_id: roomId.value,
-      abs_token: token,
-      item_id: route.query.itemId,  // the server looks up title/author from ABS
-      settings: loadRoomSettings(),
-    })
-  } else {
-    send({
-      type: 'join',
-      room_id: roomId.value,
-      abs_token: token,
-    })
-  }
+  await enterRoom()
 })
 
 async function handleMessage(msg) {
   if (msg.type === 'room_state') {
+    inRoom = true
     roomState.item = msg.item
     // Any ready-check we were part of is gone; an active one is re-sent right after room_state
     cancelBuffering()
@@ -382,35 +396,51 @@ async function handleMessage(msg) {
 
     const me = participants.value.find(p => p.name === displayName.value)
     isHost.value = me?.is_host ?? false
-    // A host whose room was lost (server restart) and just got recreated publishes its live
-    // player position: fresher than the ABS progress the server started the room from.
-    // Rejoining a room that still exists follows the room like everyone else.
-    const publishOwnPosition = isHostMode && isHost.value && msg.participants.length === 1
+    const firstTime = preparing.value
+    preparing.value = false
+    roomId.value = msg.room_id
+    keepInUrl(msg.item)
 
-    // Now open the player (saves bookmark, creates ABS session)
-    if (preparing.value && auth.token && roomState.item?.id) {
-      preparing.value = false
-      try {
-        const session = await player.open(roomState.item.id)
-        chapters.value = session.chapters ?? []
-        bookmarkSaved.value = true
-        setTimeout(() => { bookmarkSaved.value = false }, 5000)
-        await loadBookmarks()
-        playerReady = true
-        // A new room already starts at the host's ABS progress (the server looks it up)
-        followRoom()
-      } catch (e) {
-        fatalError.value = 'Failed to open playback session: ' + e.message
+    if (firstTime) {
+      if (pickedHere && msg.item.id !== linkedBook) {
+        showNotice(`This room was open already, so you joined it. Use "Change book" to switch to your book.`)
       }
-    } else {
-      // Reconnect: player already open — resync state
-      if (publishOwnPosition) {
-        const pos = player.currentTime.value
+      openBook(msg.item)
+    } else if (openedBook !== msg.item.id) {
+      openBook(msg.item)
+    } else if (playerReady.value) {
+      // Back in the room with the player still open. If the room was gone (server restart) and
+      // we just recreated it, our position is fresher than the ABS progress it started from.
+      if (isHost.value && msg.participants.length === 1) {
+        const pos = player.position()
         clock.set({ position: pos })
-        send({ type: 'seek', position: pos })
-      } else if (playerReady) {
+        // A new room is paused; if we're still playing, carry on together with the others
+        send({ type: player.isPlaying.value ? 'play_intent' : 'seek', position: pos })
+      } else {
         followRoom()
       }
+    }
+    return
+  }
+
+  if (msg.type === 'item_changed') {
+    addEvent(`${msg.sender_name} changed the book to "${msg.item.title}"`, 'normal')
+    cancelBuffering()
+    clock.set({ position: msg.position, playing: false })
+    roomState.item = msg.item
+    keepInUrl(msg.item)
+    if (openedBook !== msg.item.id) openBook(msg.item)
+    else if (playerReady.value) followRoom()
+    return
+  }
+  if (msg.type === 'book_needed') {
+    if (preparing.value) {
+      // Nobody has the room open: whoever comes first picks the book
+      router.replace({ path: '/pick', query: { room: roomId.value }, state: { reason: msg.message } })
+    } else if (inRoom) {
+      showNotice(msg.message)
+    } else {
+      fatalError.value = msg.message || 'The room has been closed.'
     }
     return
   }
@@ -452,7 +482,7 @@ async function handleMessage(msg) {
     addEvent('Only the host can control playback', 'alert')
     cancelBuffering()
     clock.set({ position: msg.position, playing: msg.playing })
-    if (playerReady) followRoom()
+    if (playerReady.value) followRoom()
     return
   }
   if (msg.type === 'error') {
@@ -468,7 +498,8 @@ async function handleMessage(msg) {
     clock.set({ position: msg.position, playing: false })
     // Still opening our session? The open flow calls startReadyWait() once it's done,
     // so we don't claim ready before we've loaded anything.
-    if (playerReady) startReadyWait()
+    if (playerReady.value) startReadyWait()
+    else if (bookError.value) sendReady() // nothing to load: don't keep the others waiting
     return
   }
 
@@ -494,7 +525,7 @@ async function handleMessage(msg) {
     clock.set({ speed: msg.rate })
   }
 
-  if (playerReady) applySyncMsg(msg)
+  if (playerReady.value) applySyncMsg(msg)
 }
 
 // Bring the local player in line with the room clock (after open, reconnect, denial)
@@ -542,25 +573,90 @@ async function roomToken() {
   try {
     return await freshToken()
   } catch (e) {
-    fatalError.value = e.message
+    if (!auth.token) signIn()
+    else fatalError.value = e.message
     return null
   }
 }
 
-async function rejoinRoom() {
+// Joins the room; opens it if it isn't there (any more) and we know a book for it
+let inRoom = false
+async function enterRoom() {
+  inRoom = false
   const token = await roomToken()
   if (!token) return
-  if (isHostMode && roomState.item?.id) {
+  const book = roomState.item?.id ?? linkedBook
+  if (book) {
     send({
       type: 'create_room',
       room_id: roomId.value,
       abs_token: token,
-      item_id: roomState.item.id,
-      settings: { ...roomSettings },
+      item_id: book, // the server looks up title, author and our progress
+      settings: roomState.item ? { ...roomSettings } : loadRoomSettings(),
     })
-  } else if (roomId.value) {
+  } else {
     send({ type: 'join', room_id: roomId.value, abs_token: token })
   }
+}
+
+function signIn() {
+  router.replace({ path: '/', query: { next: route.fullPath } })
+}
+
+// Reloading the page, or sharing its address, brings back the book that's playing now
+function keepInUrl(item) {
+  if (!left) router.replace({ path: `/room/${roomId.value}`, query: { book: item.id } })
+}
+
+// Books are opened one after the other, so that the one before is saved and closed properly
+let openedBook = null
+let bookQueue = Promise.resolve()
+function openBook(item) {
+  openedBook = item.id
+  playerReady.value = false
+  bookError.value = ''
+  bookQueue = bookQueue.then(() => switchPlayerTo(item))
+}
+
+async function switchPlayerTo(item) {
+  const outdated = () => left || openedBook !== item.id
+  if (outdated()) return
+  chapters.value = []
+  bookmarks.value = []
+  try {
+    // Saves our place in the previous book
+    await player.close()
+    if (outdated()) return
+    const session = await player.open(item.id)
+    if (left) await player.close()
+    if (outdated()) return
+    chapters.value = session.chapters ?? []
+    bookmarkSaved.value = true
+    setTimeout(() => { bookmarkSaved.value = false }, 5000)
+    await loadBookmarks()
+    if (outdated()) return
+    playerReady.value = true
+    followRoom()
+  } catch (e) {
+    if (outdated()) return
+    console.warn('Could not open the book:', e)
+    bookError.value = `You can't listen along: Audiobookshelf didn't open "${item.title}" for you. Your account may not have access to it.`
+    if (buffering.value) sendReady()
+  }
+}
+
+async function changeBook() {
+  const book = pickedBook.value
+  pickerDialog.value.close()
+  const token = await roomToken()
+  if (token) send({ type: 'change_item', abs_token: token, item_id: book.id })
+}
+
+let noticeTimer = null
+function showNotice(text) {
+  notice.value = text
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { notice.value = '' }, 12_000)
 }
 
 function setKeepAwake(on) {
@@ -574,7 +670,7 @@ function setPref(key, value) {
   if (key === 'audioTiming') {
     player.setAhead(value / 1000)
     // Jump, so the effect can be heard right away
-    if (playerReady && !buffering.value) player.seekTo(clock.current())
+    if (playerReady.value && !buffering.value) player.seekTo(clock.current())
   }
 }
 
@@ -620,12 +716,6 @@ function togglePlay() {
   }
 }
 
-function onSeek(evt) {
-  const pos = bar.value.start + Number(evt.target.value)
-  // The very end of a chapter is the start of the next, which would flip the bar mid-drag
-  seekRoom(prefs.chapterProgress ? Math.min(pos, Math.max(bar.value.start, bar.value.end - 1)) : pos)
-}
-
 function skip(seconds) {
   seekRoom(Math.max(0, player.currentTime.value + seconds))
 }
@@ -639,6 +729,17 @@ function playChapter(chapter) {
   if (!canControl.value) return
   send({ type: 'play_intent', position: chapter.start })
   addEvent(`You jumped to "${chapter.title}"`, 'normal')
+}
+
+// "Previous" first goes to the start of the current chapter, like in any player
+const CHAPTER_START_S = 3
+function stepChapter(step) {
+  const inside = player.currentTime.value - (chapters.value[currentChapter.value]?.start ?? 0)
+  const index = step < 0 && inside > CHAPTER_START_S ? currentChapter.value : currentChapter.value + step
+  const chapter = chapters.value[Math.max(0, index)]
+  if (!chapter) return
+  if (player.isPlaying.value || buffering.value) playChapter(chapter)
+  else seekRoom(chapter.start)
 }
 
 function seekRoom(pos) {
@@ -663,7 +764,7 @@ async function addBookmark() {
   if (!roomState.item?.id) return
   const time = player.currentTime.value
   const title = newBookmarkTitle.value.trim()
-    || defaultBookmarkTitle(chapters.value[currentChapterIndex(chapters.value, time)]?.title)
+    || defaultBookmarkTitle(chapters.value[currentChapterIndex(chapters.value, time)], time)
   try {
     await createBookmark(roomState.item.id, time, title)
     newBookmarkTitle.value = ''
@@ -674,27 +775,27 @@ async function addBookmark() {
 }
 
 // However the room is left (Leave, Logout, back button): save the position while signed in
-onBeforeRouteLeave(() => player.close())
+let left = false
+onBeforeRouteLeave(() => {
+  left = true
+  return player.close()
+})
 
-async function leaveRoom() {
-  await player.close()
+function leaveRoom() {
   router.push('/')
 }
 
 function copyLink() {
-  const link = `${location.origin}/room/${roomId.value}`
+  // With the book, so the link can open the room again after everyone has left
+  const book = roomState.item ? `?book=${roomState.item.id}` : ''
+  const link = `${location.origin}/room/${roomId.value}${book}`
   // The clipboard API only exists on HTTPS and localhost
-  if (navigator.clipboard) navigator.clipboard.writeText(link)
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(link)
+    copied.value = true
+    setTimeout(() => { copied.value = false }, 2000)
+  }
   else window.prompt('Copy the invite link:', link)
-}
-
-function fmt(s) {
-  if (!s || isNaN(s)) return '0:00'
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  const sec = Math.floor(s % 60)
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-  return `${m}:${String(sec).padStart(2, '0')}`
 }
 </script>
 
@@ -707,6 +808,7 @@ function fmt(s) {
 .room-code { font-size: 0.85rem; color: #aaa; display: flex; align-items: center; gap: 0.4rem; }
 .btn-copy { background: none; border: none; cursor: pointer; font-size: 1rem; line-height: 1; }
 .btn-header { background: #0f3460; border: 1px solid #1a4a80; border-radius: 6px; color: #ccc; padding: 0.4rem 0.8rem; cursor: pointer; font-size: 0.85rem; }
+.btn-header:disabled { opacity: 0.4; cursor: default; }
 .btn-header[aria-pressed=true] { border-color: #6c5ce7; color: #a29bfe; }
 .btn-leave { background: #d63031; border: none; border-radius: 6px; color: #fff; padding: 0.4rem 1rem; cursor: pointer; font-size: 0.85rem; }
 
@@ -716,6 +818,7 @@ function fmt(s) {
 .sidebar { width: 260px; border-left: 1px solid #0f3460; padding: 1rem; overflow-y: auto; background: #16213e; }
 
 .notice { background: #00b894; color: #fff; border-radius: 8px; padding: 0.75rem 1rem; margin-bottom: 1rem; font-size: 0.85rem; max-width: 500px; }
+.notice-info { background: #0f3460; }
 .status { color: #888; margin: 3rem 0; }
 
 .player { display: flex; flex-direction: column; align-items: center; gap: 1.5rem; width: 100%; max-width: 500px; }
@@ -723,10 +826,6 @@ function fmt(s) {
 .cover { width: 100%; height: 100%; object-fit: cover; }
 
 .now-chapter { margin-bottom: -0.75rem; max-width: 100%; font-size: 0.9rem; color: #a29bfe; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.progress-wrap { display: flex; align-items: center; gap: 0.75rem; width: 100%; }
-.progress { flex: 1; accent-color: #6c5ce7; }
-.time { font-size: 0.8rem; color: #888; white-space: nowrap; min-width: 45px; }
-
 .controls { display: flex; gap: 1rem; align-items: center; }
 .ctrl-btn { background: #16213e; border: 1px solid #0f3460; color: #ccc; padding: 0.6rem 1.2rem; border-radius: 8px; cursor: pointer; font-size: 0.9rem; }
 .ctrl-btn:disabled { opacity: 0.4; cursor: default; }
@@ -777,6 +876,14 @@ function fmt(s) {
 .event-normal .event-msg { color: #99a; }
 .event-alert .event-msg { color: #e17055; }
 
+.book-dialog { margin: auto; padding: 0; width: min(900px, calc(100vw - 2rem)); height: calc(100dvh - 4rem); border: 1px solid #0f3460; border-radius: 12px; background: #1a1a2e; color: #e0e0e0; overflow: hidden; }
+.book-dialog[open] { display: flex; flex-direction: column; }
+.book-dialog::backdrop { background: rgba(0,0,0,0.6); }
+.book-dialog header, .book-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.9rem 1.25rem; background: #16213e; }
+.book-dialog h2 { margin: 0; font-size: 1.1rem; }
+.book-dialog-body { flex: 1; min-height: 0; overflow-y: auto; padding: 1.25rem; }
+.btn-confirm { background: #6c5ce7; border: none; border-radius: 6px; color: #fff; padding: 0.6rem 1.2rem; cursor: pointer; font-size: 0.95rem; white-space: nowrap; }
+
 .hint-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; padding: 1rem; z-index: 100; }
 .hint-card { background: #16213e; border-radius: 12px; padding: 1.5rem; width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 0.75rem; }
 .hint-card h3 { margin: 0; color: #e0e0e0; }
@@ -799,6 +906,8 @@ function fmt(s) {
   .room-body { flex-direction: column; overflow-y: auto; }
   .player-area { flex: none; padding: 1rem; overflow: visible; }
   .player { gap: 1.1rem; }
+  .controls { gap: 0.5rem; }
+  .ctrl-btn:not(.play-btn) { padding: 0.6rem 0.65rem; }
   .cover-wrap { width: min(220px, 55vw); height: min(220px, 55vw); }
   .player-area { order: -1; }
   .chapter-panel { width: auto; flex: none; max-height: 60vh; border-right: none; border-top: 1px solid #0f3460; }

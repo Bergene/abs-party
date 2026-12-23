@@ -10,8 +10,9 @@ export function useMediaSession(getItem, player, actions) {
   const handlers = {
     play: () => actions.play(),
     pause: () => actions.pause(),
-    seekbackward: (d) => actions.skip(-(d?.seekOffset || 10)),
-    seekforward: (d) => actions.skip(d?.seekOffset || 10),
+    // The room's skip lengths, not the ones the system suggests
+    seekbackward: () => actions.skipBack(),
+    seekforward: () => actions.skipForward(),
     seekto: (d) => { if (Number.isFinite(d?.seekTime)) actions.seekTo(d.seekTime) },
   }
   for (const [action, handler] of Object.entries(handlers)) setHandler(action, handler)

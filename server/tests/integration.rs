@@ -423,9 +423,7 @@ async fn websocket_create_room_rejects_crafted_item_ids() {
     // ...and none of them created the room
     let (mut guest, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
     send_json(&mut guest, serde_json::json!({"type":"join","room_id":"abcd1234","abs_token":"bob"})).await;
-    let msg = recv_json(&mut guest).await;
-    assert_eq!(msg["type"], "error");
-    assert!(msg["message"].as_str().unwrap().contains("not found"));
+    assert_eq!(recv_json(&mut guest).await["type"], "book_needed");
 }
 
 #[tokio::test]
@@ -485,6 +483,36 @@ async fn websocket_rejects_token_abs_does_not_accept() {
 }
 
 #[tokio::test]
+async fn websocket_link_opens_the_room_or_joins_it_whatever_it_plays() {
+    let addr = spawn_test_server().await;
+    let connect = || async { tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap().0 };
+    let open = |who: &str, code: &str, item: &str| {
+        serde_json::json!({"type":"create_room","room_id":code,"abs_token":who,"item_id":item})
+    };
+    let mut alice = connect().await;
+    send_json(&mut alice, open("alice", "Friday-Books", ITEM)).await;
+    assert_eq!(recv_json(&mut alice).await["room_id"], "friday-books");
+
+    // The same link, but with a book Bob can't even access
+    let mut bob = connect().await;
+    send_json(&mut bob, open("bob", "friday-books", FORBIDDEN_ITEM)).await;
+    let state = recv_json(&mut bob).await;
+    assert_eq!((&state["type"], &state["item"]["id"]), (&"room_state".into(), &ITEM.into()));
+
+    // Bob switches the book for everyone; one he can't access only gets him a message
+    recv_json(&mut alice).await; // participant_joined
+    send_json(&mut bob, serde_json::json!({"type":"change_item","abs_token":"bob","item_id":FORBIDDEN_ITEM})).await;
+    assert_eq!(recv_json(&mut bob).await["type"], "book_needed");
+    send_json(&mut bob, serde_json::json!({"type":"change_item","abs_token":"bob","item_id":LONG_TITLE_ITEM})).await;
+    for ws in [&mut alice, &mut bob] {
+        let msg = recv_json(ws).await;
+        assert_eq!(msg["type"], "item_changed");
+        assert_eq!(msg["item"]["id"], LONG_TITLE_ITEM);
+        assert_eq!((&msg["position"], &msg["sender_name"]), (&512.25.into(), &"bob".into()));
+    }
+}
+
+#[tokio::test]
 async fn websocket_create_room_fails_for_item_host_cannot_access() {
     let addr = spawn_test_server().await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
@@ -492,8 +520,8 @@ async fn websocket_create_room_fails_for_item_host_cannot_access() {
         "type":"create_room","room_id":"abcd1234","abs_token":"alice","item_id":FORBIDDEN_ITEM
     })).await;
     let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["type"], "error");
-    assert_eq!(msg["message"], "Could not load this item from ABS");
+    assert_eq!(msg["type"], "book_needed");
+    assert!(msg["message"].as_str().unwrap().contains("Could not load this book"));
 }
 
 #[tokio::test]
@@ -863,13 +891,15 @@ async fn spawn_fake_abs_audio() -> (String, Vec<u8>) {
         let data = if index == 1 { file.clone() } else { vec![0; 3000] };
         let range = headers.get("range").map(|r| r.to_str().unwrap().to_string());
         async move {
-            let etag = [("etag", format!("\"file{index}\""))];
+            let etag = format!("\"file{index}\"");
             match range {
-                None => (StatusCode::OK, etag, data),
+                None => (StatusCode::OK, [("etag", etag), ("x", String::new())], data),
                 Some(r) => {
                     let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
-                    let part = data[a.parse().unwrap()..=b.parse().unwrap()].to_vec();
-                    (StatusCode::PARTIAL_CONTENT, etag, part)
+                    let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                    let b = b.min(data.len() - 1);
+                    let range = format!("bytes {a}-{b}/{}", data.len());
+                    (StatusCode::PARTIAL_CONTENT, [("etag", etag), ("content-range", range)], data[a..=b].to_vec())
                 }
             }
         }
@@ -901,7 +931,7 @@ async fn vbr_mp3_is_served_as_header_plus_original_file() {
     let id = |n: u32| format!("/api/audio/00000000-0000-4000-8000-00000000000{n}");
 
     let (status, _, body) = get(format!("{}/1/prepare", id(1)), None).await;
-    assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"exact":true}"#[..]));
+    assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"exact":true,"timeline":[]}"#[..]));
     // Another listener's session, not prepared
     let (_, headers, whole) = get(format!("{}/1/track.m4a", id(2)), None).await;
     assert_eq!(headers["content-type"], "audio/mp4");
@@ -926,7 +956,7 @@ async fn vbr_mp3_is_served_as_header_plus_original_file() {
 
     // Not an MP3: the client is told to play it straight from ABS
     let (_, _, body) = get(format!("{}/2/prepare", id(1)), None).await;
-    assert_eq!(body, br#"{"exact":false}"#);
+    assert_eq!(body, br#"{"exact":false,"timeline":[]}"#);
     // Anything but a session ID and a number never reaches ABS
     let (status, ..) = get("/api/audio/..%2fapi/1/prepare".into(), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

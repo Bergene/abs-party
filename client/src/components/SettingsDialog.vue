@@ -19,15 +19,22 @@
                  @change="e => $emit('room', 'pause_on_join_leave', e.target.checked)" />
           <span>Pause on join / leave</span>
         </label>
+        <label class="setting" :class="{ readonly: !isHost }">
+          <input type="checkbox" :checked="room.chapter_progress" :disabled="!isHost"
+                 @change="e => $emit('room', 'chapter_progress', e.target.checked)" />
+          <span>Progress bar shows the current chapter only</span>
+        </label>
+        <div class="skips" :class="{ readonly: !isHost }">
+          <span>Skip</span>
+          <label v-for="[key, name] in [['skip_back', 'back'], ['skip_forward', 'forward']]" :key="key">
+            {{ name }}
+            <input v-model="skips[key]" type="number" min="1" max="600" :disabled="!isHost" @change="setSkip(key)" /> s
+          </label>
+        </div>
       </section>
 
       <section class="group group-device">
         <h3>💻 This device <span class="scope">only for you</span></h3>
-        <label class="setting">
-          <input type="checkbox" :checked="device.chapterProgress"
-                 @change="e => $emit('device', 'chapterProgress', e.target.checked)" />
-          <span>Progress bar shows the current chapter only</span>
-        </label>
         <label class="setting">
           <input type="checkbox" :checked="device.showLog"
                  @change="e => $emit('device', 'showLog', e.target.checked)" />
@@ -38,6 +45,9 @@
                  @change="e => $emit('keep-awake', e.target.checked)" />
           <span>Keep screen on<template v-if="!wakeLockSupported"> (not supported by this browser)</template></span>
         </label>
+        <p v-if="behind !== null" class="note">
+          Sync right now: {{ Math.abs(Math.round(behind * 1000)) }} ms {{ behind < 0 ? 'ahead of' : 'behind' }} the room
+        </p>
         <div class="timing">
           <label for="audio-timing">Audio timing</label>
           <output for="audio-timing">{{ timing > 0 ? '+' : '' }}{{ timing }} ms</output>
@@ -55,7 +65,7 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, reactive, ref, watchEffect } from 'vue'
 
 const props = defineProps({
   isHost: Boolean,
@@ -63,12 +73,25 @@ const props = defineProps({
   device: { type: Object, required: true },
   keepAwake: Boolean,
   wakeLockSupported: Boolean,
+  /** Seconds behind the room, null when not playing */
+  behind: { type: Number, default: null },
 })
-defineEmits(['close', 'room', 'device', 'keep-awake'])
+const emit = defineEmits(['close', 'room', 'device', 'keep-awake'])
 
 const dialog = ref(null)
 // Follows the slider; applied when it's let go, as every change makes the audio jump
 const timing = ref(props.device.audioTiming)
+
+// What's being typed: bound to the room's values directly, any refresh would undo it
+const skips = reactive({})
+watchEffect(() => {
+  skips.skip_back = props.room.skip_back
+  skips.skip_forward = props.room.skip_forward
+})
+function setSkip(key) {
+  skips[key] = Math.min(600, Math.max(1, Math.round(Number(skips[key])) || props.room[key]))
+  emit('room', key, skips[key])
+}
 
 onMounted(() => dialog.value.showModal())
 </script>
@@ -89,6 +112,9 @@ h3 { margin: 0; font-size: 0.95rem; }
 .setting { display: flex; align-items: center; gap: 0.55rem; font-size: 0.9rem; cursor: pointer; }
 .setting input { accent-color: #6c5ce7; margin: 0; flex-shrink: 0; }
 .setting.readonly { color: #888; cursor: default; }
+.skips { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.9rem; font-size: 0.9rem; }
+.skips.readonly { color: #888; }
+.skips input { width: 3.6rem; padding: 0.25rem 0.4rem; background: #0f3460; border: 1px solid #1a4a80; border-radius: 4px; color: inherit; font: inherit; }
 .timing { display: grid; grid-template-columns: 1fr auto; gap: 0.4rem; font-size: 0.9rem; margin-top: 0.25rem; }
 .timing output { color: #a29bfe; font-variant-numeric: tabular-nums; }
 .timing input, .timing .note { grid-column: 1 / -1; }

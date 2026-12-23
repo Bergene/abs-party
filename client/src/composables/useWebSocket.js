@@ -5,12 +5,14 @@ const PING_INTERVAL_MS = 2000
 export function useWebSocket(onMessage, onPong) {
   const connected = ref(false)
   let ws = null
+  let closed = false
   let pingInterval = null
   let rtt = ref(0)
   let pendingPings = {}
   let pingId = 0
 
   function connect() {
+    if (closed) return
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
     ws = new WebSocket(`${protocol}://${location.host}/ws`)
 
@@ -24,8 +26,8 @@ export function useWebSocket(onMessage, onPong) {
     ws.onclose = () => {
       connected.value = false
       clearInterval(pingInterval)
-      // Reconnect after 3s
-      setTimeout(connect, 3000)
+      // Reconnect after 3s, unless we left
+      if (!closed) setTimeout(connect, 3000)
     }
 
     ws.onerror = () => ws.close()
@@ -61,6 +63,7 @@ export function useWebSocket(onMessage, onPong) {
   }
 
   function disconnect() {
+    closed = true
     clearInterval(pingInterval)
     ws?.close()
   }

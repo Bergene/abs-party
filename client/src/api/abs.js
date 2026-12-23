@@ -66,6 +66,22 @@ export async function getProgress(libraryItemId) {
   return resp.json()
 }
 
+/** Books the user is in the middle of, last played first, with `progress` from 0 to 1 */
+export async function getBooksInProgress() {
+  const [resp, me] = await Promise.all([authFetch(`${PROXY}/api/me/items-in-progress?limit=25`), getMe()])
+  if (!resp.ok) throw new Error('Failed to fetch books in progress')
+  const progress = new Map((me.mediaProgress || []).map((p) => [p.libraryItemId, p.progress]))
+  const { libraryItems = [] } = await resp.json()
+  return libraryItems
+    .filter((item) => item.mediaType === 'book')
+    .map((item) => ({
+      id: item.id,
+      title: item.media?.metadata?.title || 'Unknown',
+      hasCover: Boolean(item.media?.coverPath),
+      progress: Math.min(1, progress.get(item.id) || 0),
+    }))
+}
+
 export async function getBookmarks(libraryItemId) {
   const me = await getMe()
   return (me.bookmarks || []).filter(b => b.libraryItemId === libraryItemId)
@@ -111,18 +127,23 @@ export function trackUrl(absBase, sessionId, track) {
   return `${absBase}/public/session/${sessionId}/track/${track.index ?? 1}`
 }
 
-/** Same track with an exact time index, served by the party server (see isVbrMp3) */
+/** Same track with an exact time index, served by the party server */
 export function exactTrackUrl(sessionId, track) {
   return `/api/audio/${sessionId}/${track.index ?? 1}/track.m4a`
 }
 
-/** Lets the party server index the track. False: it can't, play the ordinary URL instead. */
+/**
+ * Asks the party server whether browsers would disagree about where they are in this track,
+ * and have it indexed if so. Returns `{ timeline }` (see utils/timeline.js) for the track at
+ * exactTrackUrl, or null if the ordinary URL is fine.
+ */
 export async function prepareExactTrack(sessionId, track) {
   try {
     const resp = await fetch(`/api/audio/${sessionId}/${track.index ?? 1}/prepare`)
-    return resp.ok && (await resp.json()).exact === true
+    const { exact, timeline } = resp.ok ? await resp.json() : {}
+    return exact ? { timeline } : null
   } catch {
-    return false
+    return null
   }
 }
 

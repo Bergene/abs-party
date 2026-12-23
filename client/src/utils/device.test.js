@@ -27,9 +27,9 @@ describe('device preferences', () => {
   })
 
   it('remembers device preferences and ignores broken ones', () => {
-    expect(loadDevicePrefs(true)).toEqual({ chapterProgress: false, showLog: true, audioTiming: 0, showChapters: false })
-    saveDevicePrefs({ chapterProgress: true, showLog: 'x', audioTiming: 200, showChapters: true })
-    expect(loadDevicePrefs(true)).toEqual({ chapterProgress: true, showLog: true, audioTiming: 200, showChapters: true })
+    expect(loadDevicePrefs(true)).toEqual({ showLog: true, audioTiming: 0, showChapters: false })
+    saveDevicePrefs({ showLog: 'x', audioTiming: 200, showChapters: true })
+    expect(loadDevicePrefs(true)).toEqual({ showLog: true, audioTiming: 200, showChapters: true })
     localStorage.setItem('absPartyDevicePrefs', '{broken')
     expect(loadDevicePrefs(false).showChapters).toBe(true)
   })

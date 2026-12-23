@@ -15,7 +15,7 @@ describe('useMediaSession', () => {
     }
     vi.stubGlobal('navigator', { mediaSession: session })
     vi.stubGlobal('MediaMetadata', class { constructor(init) { Object.assign(this, init) } })
-    actions = { play: vi.fn(), pause: vi.fn(), skip: vi.fn(), seekTo: vi.fn() }
+    actions = { play: vi.fn(), pause: vi.fn(), skipBack: vi.fn(), skipForward: vi.fn(), seekTo: vi.fn() }
     player = { isPlaying: ref(false), currentTime: ref(30), duration: ref(100), audio: new EventTarget() }
     player.audio.playbackRate = 1
     scope = effectScope()
@@ -35,7 +35,8 @@ describe('useMediaSession', () => {
     handlers.seekto({ seekTime: 42 })
     expect(actions.play).toHaveBeenCalled()
     expect(actions.pause).toHaveBeenCalled()
-    expect(actions.skip.mock.calls).toEqual([[-10], [30]])
+    expect(actions.skipBack).toHaveBeenCalledTimes(1)
+    expect(actions.skipForward).toHaveBeenCalledTimes(1)
     expect(actions.seekTo).toHaveBeenCalledWith(42)
   })
 

@@ -66,11 +66,11 @@ describe('shortenTitle', () => {
 describe('defaultBookmarkTitle', () => {
   const date = new Date(2026, 0, 5, 20, 7, 9)
 
-  it('is the chapter with a timestamp', () => {
-    expect(defaultBookmarkTitle('Chapter 3', date)).toBe('Chapter 3 - 2026-01-05 20:07:09')
+  it('is the chapter with the time in it and a timestamp', () => {
+    expect(defaultBookmarkTitle({ title: 'Chapter 3', start: 600 }, 754.6, date)).toBe('Chapter 3 - 2:34 - 2026-01-05 20:07:09')
   })
 
-  it('is just the timestamp without a chapter', () => {
-    expect(defaultBookmarkTitle(undefined, date)).toBe('2026-01-05 20:07:09')
+  it('has the position in the book without a chapter', () => {
+    expect(defaultBookmarkTitle(undefined, 6130, date)).toBe('1:42:10 - 2026-01-05 20:07:09')
   })
 })

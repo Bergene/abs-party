@@ -1,6 +1,7 @@
-//! `/api/audio/*`: variable-bitrate MP3s with an exact time index (see mp3.rs), so that every
-//! browser plays the same audio at the same position. All other audio goes straight from ABS
-//! to the browser.
+//! `/api/audio/*`: files that browsers disagree about get an exact time index here, so that
+//! every browser plays the same audio at the same position: MP3s with a variable bitrate (see
+//! mp3.rs) and M4Bs with wrong time stamps (mp4.rs). All other audio goes straight from ABS to
+//! the browser.
 //!
 //! No token needed, like ABS's own `/public/session/...`: the playback session ID is the secret.
 
@@ -23,9 +24,13 @@ use futures_util::{stream, StreamExt};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::{mp3::Scanner, AppState};
+use crate::{
+    mp3::{is_constant, Scanner},
+    mp4::{repair, Timeline},
+    AppState,
+};
 
-/// Indexing reads the whole file once. If that takes longer, the listener plays the file the
+/// Indexing an MP3 reads the whole file once. If that takes longer, the listener plays the file the
 /// ordinary way; the index is still finished, for the next time.
 const PREPARE_WAIT: Duration = Duration::from_secs(12);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,12 +38,19 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
 const CACHE_TRACKS: usize = 10_000;
 
+/// Pieces of an MP3 that are looked at to tell whether its bitrate is constant
+const PIECES: u64 = 8;
+const PIECE_BYTES: u64 = 16 * 1024;
+const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+
 struct Indexed {
     header: Bytes,
     file_len: u64,
+    /// Empty if real time is the file's time
+    timeline: Timeline,
 }
 
-/// `None` in the cell: not an MP3 we can index
+/// `None` in the cell: browsers can play the file as it is, or we can't help
 type Slot = Arc<OnceCell<Option<Arc<Indexed>>>>;
 type TrackId = (Uuid, u32);
 
@@ -80,21 +92,22 @@ pub fn router() -> Router<AppState> {
         .route("/:session_id/:index/track.m4a", get(track))
 }
 
-/// `{ exact: true }` once `track.m4a` can be played, `false` if the track should be played
+/// `{ exact: true, timeline }` once `track.m4a` can be played, `false` if the track should be played
 /// straight from ABS.
 async fn prepare(State(state): State<AppState>, Path((session, index)): Path<TrackId>) -> Response {
-    let exact = match tokio::time::timeout(PREPARE_WAIT, indexed(&state, (session, index))).await {
-        Ok(Ok(found)) => found.is_some(),
+    let found = match tokio::time::timeout(PREPARE_WAIT, indexed(&state, (session, index))).await {
+        Ok(Ok(found)) => found,
         Ok(Err(e)) => {
             tracing::warn!("Could not index track {index}: {e:#}");
-            false
+            None
         }
         Err(_) => {
             tracing::warn!("Indexing track {index} takes long; playing it without for now");
-            false
+            None
         }
     };
-    Json(serde_json::json!({ "exact": exact })).into_response()
+    let timeline = found.as_ref().map(|f| &f.timeline[..]).unwrap_or_default();
+    Json(serde_json::json!({ "exact": found.is_some(), "timeline": timeline })).into_response()
 }
 
 async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<Indexed>>> {
@@ -104,26 +117,95 @@ async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<
     let state = state.clone();
     // Its own task, so it completes even if this listener stops waiting
     tokio::spawn(async move {
-        let resp = state.abs.session_track(track.0, track.1, None).await?.error_for_status()?;
-        let h = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let source = Source { state: &state, track };
+        let (head, total, headers) = source.read(0, PIECE_BYTES).await?;
+        let h = |name| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
         let file = match h(header::ETAG) {
             "" => format!("{}/{}", track.0, track.1),
-            etag => format!("{etag} {} {}", h(header::CONTENT_LENGTH), h(header::LAST_MODIFIED)),
+            etag => format!("{etag} {total} {}", h(header::LAST_MODIFIED)),
         };
         let slot = state.exact_audio.slot(track, file);
-        slot.get_or_try_init(|| scan(resp)).await.cloned()
+        let index = || async {
+            let found = match head.get(4..8) {
+                Some(b"ftyp") => index_mp4(&source, total).await?,
+                _ => index_mp3(&source, total).await?,
+            };
+            Ok::<_, anyhow::Error>(found.map(|(header, timeline)| {
+                Arc::new(Indexed { header: header.into(), file_len: total, timeline })
+            }))
+        };
+        slot.get_or_try_init(index).await.cloned()
     })
     .await?
 }
 
-async fn scan(mut resp: reqwest::Response) -> anyhow::Result<Option<Arc<Indexed>>> {
+struct Source<'a> {
+    state: &'a AppState,
+    track: TrackId,
+}
+
+impl Source<'_> {
+    /// Up to `len` bytes at `from`, and the size of the whole file
+    async fn read(&self, from: u64, len: u64) -> anyhow::Result<(Bytes, u64, reqwest::header::HeaderMap)> {
+        let range = format!("bytes={from}-{}", from + len - 1);
+        let resp = self.state.abs.session_track(self.track.0, self.track.1, Some(&range)).await?.error_for_status()?;
+        let headers = resp.headers().clone();
+        let total = headers
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("Audiobookshelf didn't answer with a part of the file"))?;
+        Ok((tokio::time::timeout(READ_TIMEOUT, resp.bytes()).await??, total, headers))
+    }
+}
+
+type Found = Option<(Vec<u8>, Timeline)>;
+
+async fn index_mp3(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
+    let mut pieces = Vec::new();
+    for i in 0..PIECES {
+        pieces.push(source.read(total * i / PIECES, PIECE_BYTES).await?.0);
+    }
+    if is_constant(pieces.iter().map(|p| &p[..])) {
+        return Ok(None);
+    }
+    let mut resp = source.state.abs.session_track(source.track.0, source.track.1, None).await?.error_for_status()?;
     let mut scanner = Scanner::default();
-    let mut file_len = 0;
     while let Some(data) = tokio::time::timeout(READ_TIMEOUT, resp.chunk()).await?? {
-        file_len += data.len() as u64;
         scanner.feed(&data);
     }
-    Ok(scanner.finish().map(|h| Arc::new(Indexed { header: h.into(), file_len })))
+    Ok(scanner.finish().map(|header| (header, Vec::new())))
+}
+
+/// Length of a box's own header, and of the whole box, from its first 16 bytes
+fn box_size(head: &[u8], rest_of_file: u64) -> Option<(u64, u64)> {
+    let (skip, len) = match u32::from_be_bytes(head[..4].try_into().ok()?) {
+        0 => (8, rest_of_file),
+        1 => (16, u64::from_be_bytes(head[8..16].try_into().ok()?)),
+        n => (8, u64::from(n)),
+    };
+    // An empty box is fine (ffmpeg writes one), anything smaller would make us go in circles
+    (len >= skip).then_some((skip, len))
+}
+
+/// Only reads the file's own index, wherever that is
+async fn index_mp4(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
+    let mut at = 0;
+    while at + 16 <= total {
+        let (head, ..) = source.read(at, 16).await?;
+        if head.len() < 16 {
+            break;
+        }
+        let Some((skip, len)) = box_size(&head, total - at) else { break };
+        if &head[4..8] == b"moov" {
+            if len > MAX_MOOV_BYTES {
+                break;
+            }
+            let (moov, ..) = source.read(at + skip, len - skip).await?;
+            return Ok(repair(&moov).and_then(|(track, timeline)| Some((track.header(total)?, timeline))));
+        }
+        at = at.saturating_add(len);
+    }
+    Ok(None)
 }
 
 /// The header we made up, followed by the file as ABS has it.
@@ -194,6 +276,17 @@ fn parse_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_box_sizes() {
+        let head = |a: u32, b: u64| [&a.to_be_bytes()[..], b"free", &b.to_be_bytes()].concat();
+        assert_eq!(box_size(&head(8, 0), 99), Some((8, 8)));
+        assert_eq!(box_size(&head(500, 0), 99), Some((8, 500)));
+        assert_eq!(box_size(&head(0, 0), 99), Some((8, 99)));
+        assert_eq!(box_size(&head(1, 5 << 32), 99), Some((16, 5 << 32)));
+        assert_eq!(box_size(&head(7, 0), 99), None);
+        assert_eq!(box_size(&head(1, 8), 99), None);
+    }
 
     #[test]
     fn parses_ranges() {

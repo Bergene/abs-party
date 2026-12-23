@@ -5,6 +5,8 @@
 //! find the frames once, and describe them in an MP4 header that goes in front of the untouched
 //! MP3 file; the audio itself is neither copied nor re-encoded.
 
+use crate::mp4::{b32, mp4_box, Track};
+
 const FRAMES_PER_CHUNK: u32 = 40; // about a second
 const HEADER: usize = 4;
 /// Enough of the first frame to recognise the info frame that encoders put there
@@ -133,31 +135,9 @@ impl Scanner {
         self.scan(true);
         let first = self.first?;
         let file_len = self.base + self.buf.len() as u64;
-        let duration = self.sizes.len() as u64 * u64::from(first.samples);
-        let fits = |n: u64| u32::try_from(n).is_ok();
-        if self.sizes.is_empty()
-            || self.garbage > file_len / 10
-            || !fits(duration)
-            || !fits(file_len + 6 * self.sizes.len() as u64 + 4096)
-        {
+        if self.sizes.is_empty() || self.garbage > file_len / 10 {
             return None;
         }
-        // The offsets in the header depend on its length, which doesn't depend on the offsets
-        let len = self.header(first, duration as u32, file_len as u32, 0).len() as u32;
-        Some(self.header(first, duration as u32, file_len as u32, len))
-    }
-
-    fn header(&self, first: Frame, duration: u32, file_len: u32, shift: u32) -> Vec<u8> {
-        let rate = first.sample_rate;
-        const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
-        let b32 = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
-
-        let mvhd = b32(&[&[0, 0, 0, rate, duration, 0x10000, 0x0100_0000, 0, 0][..], &MATRIX, &[0; 6], &[2]].concat());
-        // Flags 7: enabled, in movie, in preview
-        let tkhd = b32(&[&[7, 0, 0, 1, 0, duration, 0, 0, 0, 0x0100_0000][..], &MATRIX, &[0, 0]].concat());
-        let mdhd = b32(&[0, 0, 0, rate, duration, 0x55c4_0000]); // language "und"
-        let mut hdlr = b32(&[0, 0, u32::from_be_bytes(*b"soun"), 0, 0, 0]);
-        hdlr.push(0);
 
         // MPEG-4 calls it 0x6b for MPEG 1 sample rates and 0x69 for the lower ones
         let object_type = if first.samples == 1152 { 0x6b } else { 0x69 };
@@ -168,10 +148,9 @@ impl Scanner {
         let mut mp4a = b32(&[0, 1, 0, 0]);
         mp4a.extend(first.channels.to_be_bytes());
         mp4a.extend([0, 16, 0, 0, 0, 0]);
-        mp4a.extend((rate << 16).to_be_bytes());
+        mp4a.extend((first.sample_rate << 16).to_be_bytes());
         mp4a.extend(mp4_box(b"esds", &[&esds]));
 
-        let frames = self.sizes.len() as u32;
         let mut stsc = Vec::new();
         let mut last = 0;
         for (i, &(_, count)) in self.chunks.iter().enumerate() {
@@ -180,36 +159,43 @@ impl Scanner {
                 last = count;
             }
         }
-        let offsets: Vec<u32> = self.chunks.iter().map(|&(at, _)| at as u32 + shift).collect();
+        let frames = self.sizes.len() as u32;
         let sizes: Vec<u32> = self.sizes.iter().map(|&s| u32::from(s)).collect();
-        let stbl = mp4_box(b"stbl", &[
-            &mp4_box(b"stsd", &[&b32(&[0, 1]), &mp4_box(b"mp4a", &[&mp4a])]),
-            &mp4_box(b"stts", &[&b32(&[0, 1, frames, first.samples])]),
-            &mp4_box(b"stsc", &[&b32(&[0, stsc.len() as u32 / 3]), &b32(&stsc)]),
-            &mp4_box(b"stsz", &[&b32(&[0, 0, frames]), &b32(&sizes)]),
-            &mp4_box(b"stco", &[&b32(&[0, offsets.len() as u32]), &b32(&offsets)]),
-        ]);
-        let dinf = mp4_box(b"dinf", &[&mp4_box(b"dref", &[&b32(&[0, 1]), &mp4_box(b"url ", &[&b32(&[1])])])]);
-        let minf = mp4_box(b"minf", &[&mp4_box(b"smhd", &[&b32(&[0, 0])]), &dinf, &stbl]);
-        let mdia = mp4_box(b"mdia", &[&mp4_box(b"mdhd", &[&mdhd]), &mp4_box(b"hdlr", &[&hdlr]), &minf]);
-        let trak = mp4_box(b"trak", &[&mp4_box(b"tkhd", &[&tkhd]), &mdia]);
-
-        let mut out = mp4_box(b"ftyp", &[b"M4A \0\0\x02\0M4A isomiso2"]);
-        out.extend(mp4_box(b"moov", &[&mp4_box(b"mvhd", &[&mvhd]), &trak]));
-        // The MP3 file follows as the contents of this box
-        out.extend((file_len + 8).to_be_bytes());
-        out.extend(b"mdat");
-        out
+        Track {
+            sample_rate: first.sample_rate,
+            samples_per_frame: first.samples,
+            frames,
+            stsd: [b32(&[0, 1]), mp4_box(b"mp4a", &[&mp4a])].concat(),
+            stsc: [b32(&[0, stsc.len() as u32 / 3]), b32(&stsc)].concat(),
+            stsz: [b32(&[0, 0, frames]), b32(&sizes)].concat(),
+            chunk_offsets: self.chunks.iter().map(|&(at, _)| at).collect(),
+        }
+        .header(file_len)
     }
 }
 
-fn mp4_box(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
-    let len = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(len);
-    out.extend((len as u32).to_be_bytes());
-    out.extend(kind);
-    parts.iter().for_each(|p| out.extend(*p));
-    out
+/// Whether these pieces from all over a file only have frames of one bitrate. Browsers find
+/// their way in such a file by themselves.
+pub fn is_constant<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut bitrate = None;
+    for piece in pieces {
+        let mut at = 0;
+        while at + HEADER <= piece.len() {
+            // As in `scan`, only believe a frame that is followed by another
+            let next = parse_header(&piece[at..])
+                .map(|f| at + f.len)
+                .filter(|&n| piece.get(n..n + HEADER).is_some_and(|h| parse_header(h).is_some()));
+            let Some(next) = next else {
+                at += 1;
+                continue;
+            };
+            if *bitrate.get_or_insert(piece[at + 2] >> 4) != piece[at + 2] >> 4 {
+                return false;
+            }
+            at = next;
+        }
+    }
+    bitrate.is_some()
 }
 
 #[cfg(test)]
@@ -274,6 +260,15 @@ mod tests {
         // The last box spans the file exactly
         let mdat = u32::from_be_bytes(whole[whole.len() - 8..whole.len() - 4].try_into().unwrap());
         assert_eq!(mdat as usize, file.len() + 8);
+    }
+
+    #[test]
+    fn tells_constant_from_variable_bitrate() {
+        let (a, b) = ([frame(5), frame(5), frame(5)].concat(), [frame(5), frame(9), frame(9)].concat());
+        assert!(is_constant([&a[..], &a[100..]].into_iter()));
+        assert!(!is_constant([&b[..]].into_iter()));
+        assert!(!is_constant([&a[..], &[frame(9), frame(9)].concat()].into_iter()));
+        assert!(!is_constant([&[0u8; 500][..]].into_iter()));
     }
 
     #[test]

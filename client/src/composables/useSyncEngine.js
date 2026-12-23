@@ -1,3 +1,5 @@
+import { ref } from 'vue'
+
 // Applies the room's commands to the player and keeps it in step with the room clock.
 // Small gaps are closed by playing slightly faster or slower, which is barely audible;
 // only a big gap is worth the interruption of a seek.
@@ -16,6 +18,8 @@ const SEEK_WAIT_MAX_MS = 60_000
 const START_TOLERANCE = 0.3
 
 export function useSyncEngine(player, rtt, onDesync, now = () => performance.now()) {
+  /** Seconds this player is behind the room (< 0: ahead), null while unknown */
+  const behind = ref(null)
   let nudge = 0
   let lastSeekAt = -Infinity
   let seekWait = SEEK_WAIT_MIN_MS
@@ -56,6 +60,7 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
     if (!player.hasData()) return
     const gap = target - player.position()
     const off = Math.abs(gap)
+    behind.value = gap
 
     if (off > SEEK_ABOVE) {
       const sinceSeek = now() - lastSeekAt
@@ -79,5 +84,5 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
     }
   }
 
-  return { handleMessage, follow }
+  return { handleMessage, follow, behind }
 }

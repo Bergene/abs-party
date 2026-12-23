@@ -21,18 +21,26 @@ abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of 
 
 - Listeners follow the server's clock and are normally kept within a tenth of a second, instead of only being corrected once they were seconds apart.
 - Corrections are made by playing 1–3% faster or slower, in a way that avoids clicks and static. Only gaps over a second are closed with a jump.
-- MP3s with a variable bitrate play in sync in different browsers. Browsers only guess where they are in such files and could be seconds apart; the party server now gives them an exact index.
+- Different browsers stay in sync, also with files they disagree about: in MP3s with a variable bitrate they only guess where they are, and in M4Bs with inaccurate time stamps they drift apart by up to seconds. The party server gives such files an exact index.
 - An **Audio timing** setting per device, to make up for speakers that play late, such as Bluetooth ones.
 - Fixes for rooms that never started, and much less skipping on slow connections.
+
+**Rooms**
+
+- **Currently listening:** the books you're in the middle of, on the start page and when picking a book.
+- Room codes of your own choice, such as `friday-books`.
+- Invite links that work for everyone with an account: they lead through signing in if needed, and open the room again if everyone had left.
+- **Change book** for everyone without leaving the room.
 
 **Room page**
 
 - A chapter list: click a chapter to take everyone there. The **Chapters** button hides it.
-- The name of the current chapter above the progress bar, which can show just the chapter instead of the whole book.
+- Buttons for the previous and next chapter, and adjustable skip lengths.
+- A progress bar for the current chapter or the whole book, with a tooltip that shows where you'll land. Dragging it makes everyone jump once, when you let go.
 - Three columns: chapters, player, listeners and bookmarks. On phones they are stacked.
 - A **Settings** window with the room's settings and those of your own device clearly apart.
 - A larger, scrollable log, which can be hidden.
-- Bookmarks without a title are named after the chapter, with date and time.
+- Bookmarks without a title are named after the chapter and the time in it: `Chapter 4 - 12:34 - 2026-01-31 20:15:00`.
 
 These changes are only available from this repository. There is no ready-made Docker image of this fork: Portainer builds it from the source code here.
 
@@ -73,7 +81,7 @@ Open the stack in Portainer and choose **Pull and redeploy**. The image is rebui
 ## How it works
 
 - **Log in with your ABS account.** The party server forwards the login to ABS; there are no separate accounts. The browser keeps the ABS tokens and renews them as needed.
-- **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server only relays audio for books that ABS has to transcode and for MP3s with a variable bitrate. It reads each of those once in full to index it, so the first start can take a few seconds longer.
+- **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server only relays audio for books that ABS has to transcode, for MP3s with a variable bitrate and for M4Bs with inaccurate time stamps. It reads each of those MP3s once in full to index it, so their first start can take a few seconds longer.
 - **The party server is a sync bus.** A WebSocket per listener relays play/pause/seek; play waits until everyone has buffered, and each listener keeps itself in step with the room: small gaps by playing very slightly faster or slower, gaps over 1s by jumping.
 - **ABS API calls go through a reverse proxy** (`/api/abs-proxy/*`) to avoid CORS. Only an allowlist of read and playback-session endpoints is forwarded.
 - **Chapters:** the room page lists the book's chapters. Clicking one takes everyone there and starts playing once all have loaded it.
@@ -85,15 +93,19 @@ Open the stack in Portainer and choose **Pull and redeploy**. The image is rebui
   | Setting | Default | |
   |---|---|---|
   | Only host controls playback | off | Guests can't play, pause or seek |
+  | Progress bar shows the current chapter only | on | Position and length of the chapter instead of the book. Books without chapters always show the whole book |
+  | Skip back / forward | 10 s | 1 to 600 seconds, also for headset and lock screen buttons |
   | Pause on join / leave | on | A join pauses everyone until the newcomer has loaded and buffered, then playback resumes on its own. A leave pauses. When off, playback continues and newcomers catch up on their own |
 - **Device settings** (under **Settings**; only for you, remembered in this browser):
 
   | Setting | Default | |
   |---|---|---|
-  | Progress bar shows the current chapter only | off | Position and length of the chapter instead of the book |
   | Show the log at the bottom | on | Who joined, paused, jumped and so on |
   | Keep screen on | on for phones and tablets | While you're in a room |
   | Audio timing | 0 ms | Plays up to a second earlier or later than the room |
+- **Changing the book:** whoever may control playback can do it. Everyone's place in the old book is saved, and the new one waits, paused, at the progress of the person who picked it. A listener whose account has no access to it stays in the room, but hears nothing.
+- **Room codes** have 3 to 32 letters (a-z), digits or dashes; upper and lower case are the same. Leave the field empty for a random code.
+- **Invite links** contain the room code and the book. If the room is open, the link joins it, whatever it's playing. If not, whoever comes first opens it with the book from the link, at their own progress, and becomes host. With just a code, they pick a book first.
 - **Rooms live in memory** and disappear when the last person leaves. No database.
 
 ## Development

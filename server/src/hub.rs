@@ -47,14 +47,16 @@ pub fn new_room_map() -> RoomMap {
     Arc::new(DashMap::new())
 }
 
-fn validate_room_id(id: &str) -> Result<(), String> {
-    if id.len() != 8 {
-        return Err("Room ID must be exactly 8 characters".into());
+/// The form a room code is stored in: people type them, so case doesn't matter
+pub fn room_code(input: &str) -> Result<String, String> {
+    let code = input.trim().to_ascii_lowercase();
+    if !(3..=32).contains(&code.chars().count()) {
+        return Err("A room code has 3 to 32 characters".into());
     }
-    if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("Room ID may only contain letters and digits".into());
+    if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("A room code may only contain the letters a-z, digits and dashes".into());
     }
-    Ok(())
+    Ok(code)
 }
 
 /// Create a new room with the given ID, or join the existing room if the ID is already in use.
@@ -68,12 +70,12 @@ pub async fn create_room(
     host: Participant,
     settings: RoomSettings,
 ) -> Result<bool, String> {
-    validate_room_id(&room_id)?;
+    let room_id = room_code(&room_id)?;
     if rooms.contains_key(&room_id) {
         join_room(rooms, &room_id, host).await?;
         return Ok(false);
     }
-    let mut room = Room::new(room_id.clone(), item, host, settings);
+    let mut room = Room::new(room_id.clone(), item, host, settings.sanitized());
     if start_position.is_finite() && start_position > 0.0 {
         room.position = start_position;
     }
@@ -86,10 +88,10 @@ pub async fn join_room(
     room_id: &str,
     participant: Participant,
 ) -> Result<(), String> {
-    validate_room_id(room_id)?;
+    let room_id = &room_code(room_id)?;
     let arc = rooms
         .get(room_id)
-        .ok_or_else(|| "Room not found — the host hasn't opened the room yet".to_string())?
+        .ok_or_else(|| "Room not found".to_string())?
         .clone();
 
     let mut room = arc.lock().await;
@@ -167,6 +169,25 @@ pub async fn handle_play_intent(rooms: &RoomMap, room_id: &str, sender_id: Uuid,
         start_ready_check(&arc, &mut room, position, expected);
         // Broadcast to ALL participants (including sender) so everyone starts buffering
         room.broadcast(&ServerMessage::PlayIntent { position, sender_name, joined: false });
+    }
+}
+
+/// Everyone switches to `item`, paused at `position`; whoever presses play next starts it.
+pub async fn handle_change_item(rooms: &RoomMap, room_id: &str, sender_id: Uuid, item: ItemInfo, position: f64) {
+    if let Some(arc) = rooms.get(room_id).map(|r| r.clone()) {
+        let mut room = arc.lock().await;
+        if !room.may_control(sender_id) {
+            room.deny_control(sender_id);
+            return;
+        }
+        let sender_name = room.participants.iter()
+            .find(|p| p.id == sender_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        room.pause_now();
+        room.position = if position.is_finite() { position.max(0.0) } else { 0.0 };
+        room.item = item.clone();
+        room.broadcast(&ServerMessage::ItemChanged { item, position: room.position, sender_name });
     }
 }
 
@@ -251,6 +272,7 @@ pub async fn handle_update_settings(rooms: &RoomMap, room_id: &str, sender_id: U
         if !room.is_host(sender_id) {
             return;
         }
+        let settings = settings.sanitized();
         room.settings = settings;
         room.broadcast(&ServerMessage::SettingsChanged { settings });
     }
@@ -300,26 +322,46 @@ mod tests {
     use crate::room::test_helpers::{make_item, make_participant};
 
     #[test]
-    fn validate_room_id_rejects_short() {
-        assert!(validate_room_id("abc").is_err());
+    fn room_codes_can_be_chosen_and_ignore_case() {
+        assert_eq!(room_code(" Friday-Books "), Ok("friday-books".into()));
+        assert_eq!(room_code("a1b2c3d4"), Ok("a1b2c3d4".into()));
+        for bad in ["", "ab", "a b c", "a/../b", "bücher", "x_y", &"x".repeat(33)] {
+            assert!(room_code(bad).is_err(), "{bad}");
+        }
     }
 
-    #[test]
-    fn validate_room_id_rejects_long() {
-        assert!(validate_room_id("abcdefghi").is_err());
-    }
+    #[tokio::test]
+    async fn changing_the_book_pauses_everyone_at_the_new_position() {
+        let rooms = new_room_map();
+        let (host, _host_rx) = make_participant("Alice");
+        let (guest, mut guest_rx) = make_participant("Bob");
+        let guest_id = guest.id;
+        create_room(&rooms, "testroom".into(), make_item(), 0.0, host, RoomSettings::default()).await.unwrap();
+        join_room(&rooms, "TestRoom", guest).await.unwrap();
+        handle_play_intent(&rooms, "testroom", guest_id, 50.0).await;
 
-    #[test]
-    fn validate_room_id_rejects_invalid_chars() {
-        assert!(validate_room_id("abcd!@#$").is_err());
-        assert!(validate_room_id("abcd efgh").is_err());
-    }
+        let item = ItemInfo { title: "Next one".into(), ..make_item() };
+        handle_change_item(&rooms, "testroom", guest_id, item.clone(), 120.0).await;
+        assert_eq!(playback_state(&rooms, "testroom").await, (120.0, false));
+        {
+            let room = rooms.get("testroom").unwrap().clone();
+            let room = room.lock().await;
+            assert!(room.ready_check.is_none(), "the pending play was for the old book");
+            assert_eq!(room.item.title, "Next one");
+        }
+        let mut last = None;
+        while let Ok(msg) = guest_rx.try_recv() { last = Some(msg); }
+        assert!(matches!(last, Some(ServerMessage::ItemChanged { position, .. }) if position == 120.0));
 
-    #[test]
-    fn validate_room_id_accepts_valid() {
-        assert!(validate_room_id("abcd1234").is_ok());
-        assert!(validate_room_id("ABCD1234").is_ok());
-        assert!(validate_room_id("AbCd1234").is_ok());
+        // With the controls locked, only the host may do it
+        let host_id = rooms.get("testroom").unwrap().lock().await.host_id;
+        let locked = RoomSettings { host_only_controls: true, skip_back: 0, skip_forward: 9999, ..Default::default() };
+        handle_update_settings(&rooms, "testroom", host_id, locked).await;
+        handle_change_item(&rooms, "testroom", guest_id, make_item(), 0.0).await;
+        let room = rooms.get("testroom").unwrap().clone();
+        let room = room.lock().await;
+        assert_eq!(room.item.title, "Next one");
+        assert_eq!((room.settings.skip_back, room.settings.skip_forward), (1, 600));
     }
 
     #[tokio::test(start_paused = true)]
@@ -566,14 +608,14 @@ mod tests {
     }
 
     fn host_only() -> RoomSettings {
-        RoomSettings { host_only_controls: true, pause_on_join_leave: true }
+        RoomSettings { host_only_controls: true, pause_on_join_leave: true, ..Default::default() }
     }
 
     #[tokio::test]
     async fn create_room_stores_settings_in_room_state() {
         let rooms = new_room_map();
         let (host, _rx) = make_participant("Alice");
-        let settings = RoomSettings { host_only_controls: true, pause_on_join_leave: false };
+        let settings = RoomSettings { host_only_controls: true, pause_on_join_leave: false, ..Default::default() };
         create_room(&rooms, "testroom".into(), make_item(), 0.0, host, settings).await.unwrap();
         let (guest, mut guest_rx) = make_participant("Bob");
         join_room(&rooms, "testroom", guest).await.unwrap();
@@ -743,7 +785,7 @@ mod tests {
 
     #[tokio::test]
     async fn join_during_pending_play_does_not_wait_when_pause_disabled() {
-        let settings = RoomSettings { host_only_controls: false, pause_on_join_leave: false };
+        let settings = RoomSettings { host_only_controls: false, pause_on_join_leave: false, ..Default::default() };
         let (rooms, host_id, _host_rx, guest_id, _guest_rx) = two_person_room(settings).await;
         handle_play_intent(&rooms, "testroom", host_id, 30.0).await;
         handle_ready(&rooms, "testroom", host_id).await;
@@ -759,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn join_and_leave_keep_playing_when_pause_disabled() {
-        let settings = RoomSettings { host_only_controls: false, pause_on_join_leave: false };
+        let settings = RoomSettings { host_only_controls: false, pause_on_join_leave: false, ..Default::default() };
         let (rooms, host_id, mut host_rx, guest_id, _guest_rx) = two_person_room(settings).await;
         start_playing(&rooms, &[host_id, guest_id]).await;
         while host_rx.try_recv().is_ok() {}

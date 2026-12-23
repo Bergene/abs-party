@@ -19,6 +19,11 @@ pub enum ClientMessage {
         #[serde(default)]
         settings: RoomSettings,
     },
+    /// Everyone in the room switches to another book
+    ChangeItem {
+        abs_token: String,
+        item_id: Uuid,
+    },
     UpdateSettings {
         settings: RoomSettings,
     },
@@ -52,6 +57,17 @@ pub enum ServerMessage {
         speed: f64,
         participants: Vec<ParticipantInfo>,
         settings: RoomSettings,
+    },
+    /// The room can't be opened without (another) book: it doesn't exist and the client named no
+    /// book to create it with, or one that ABS doesn't give this user.
+    BookNeeded {
+        message: String,
+    },
+    /// The room has switched to another book, paused at `position`
+    ItemChanged {
+        item: ItemInfo,
+        position: f64,
+        sender_name: String,
     },
     SettingsChanged {
         settings: RoomSettings,
@@ -117,11 +133,30 @@ pub struct RoomSettings {
     pub host_only_controls: bool,
     /// Pause playback for everyone when a participant joins or leaves.
     pub pause_on_join_leave: bool,
+    /// The progress bar covers the current chapter instead of the whole book.
+    pub chapter_progress: bool,
+    /// Seconds the skip buttons jump.
+    pub skip_back: u32,
+    pub skip_forward: u32,
+}
+
+impl RoomSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.skip_back = self.skip_back.clamp(1, 600);
+        self.skip_forward = self.skip_forward.clamp(1, 600);
+        self
+    }
 }
 
 impl Default for RoomSettings {
     fn default() -> Self {
-        Self { host_only_controls: false, pause_on_join_leave: true }
+        Self {
+            host_only_controls: false,
+            pause_on_join_leave: true,
+            chapter_progress: true,
+            skip_back: 10,
+            skip_forward: 10,
+        }
     }
 }
 

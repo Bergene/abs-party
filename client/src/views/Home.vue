@@ -6,6 +6,7 @@
 
       <template v-if="!auth.token">
         <h2>Sign in</h2>
+        <p v-if="next" class="sub">Sign in to enter the room you were invited to.</p>
 
         <form @submit.prevent="doLogin">
           <label>Username
@@ -20,6 +21,7 @@
       </template>
 
       <template v-else>
+        <ContinueListening @pick="b => router.push({ path: '/pick', query: { book: b.id } })" />
         <div class="actions">
           <button @click="goCreate">Create a room</button>
         </div>
@@ -27,7 +29,7 @@
         <h2>Join a room</h2>
         <form @submit.prevent="doJoin">
           <label>Room code
-            <input v-model="joinCode" placeholder="e.g. a1b2c3d4" required />
+            <input v-model="joinCode" placeholder="e.g. friday-books" autocapitalize="none" spellcheck="false" required />
           </label>
           <p v-if="joinError" class="error">{{ joinError }}</p>
           <button type="submit">Join</button>
@@ -39,11 +41,18 @@
 
 <script setup>
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import ContinueListening from '../components/ContinueListening.vue'
+import { parseRoomCode } from '../utils/roomCode.js'
 import { login } from '../api/abs.js'
 import { auth, setSession } from '../api/session.js'
 
+const route = useRoute()
 const router = useRouter()
+
+// The room someone was on their way to when they turned out not to be signed in
+const next = /^\/room\/[^/]/.test(route.query.next ?? '') ? route.query.next : ''
+if (next && auth.token) router.replace(next)
 
 const form = ref({ username: '', password: '' })
 const loading = ref(false)
@@ -58,6 +67,7 @@ async function doLogin() {
   try {
     const data = await login(form.value.username, form.value.password)
     setSession(data.user)
+    if (next) router.replace(next)
   } catch (e) {
     error.value = e.message
   } finally {
@@ -70,8 +80,9 @@ function goCreate() {
 }
 
 function doJoin() {
-  if (!joinCode.value.trim()) return
-  router.push(`/room/${joinCode.value.trim()}`)
+  const code = parseRoomCode(joinCode.value)
+  if (code) router.push(`/room/${code}`)
+  else joinError.value = 'A room code has 3 to 32 letters (a-z), digits or dashes.'
 }
 </script>
 

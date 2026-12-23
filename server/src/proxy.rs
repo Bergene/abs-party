@@ -17,6 +17,7 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/me", get(forward))
+        .route("/api/me/items-in-progress", get(forward))
         .route("/api/me/progress/:item_id", get(forward))
         .route("/api/me/item/:item_id/bookmark", post(forward))
         .route("/api/libraries", get(forward))
