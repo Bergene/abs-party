@@ -1,103 +1,55 @@
 # abs-party
 
-Listen to an audiobook together on a shared [Audiobookshelf](https://www.audiobookshelf.org/) instance. One person (the host) opens a room with a book, others join by link or room code, and playback stays in sync for everyone.
+Listen to an audiobook together on a shared [Audiobookshelf](https://www.audiobookshelf.org/) (ABS) instance. One person (the host) opens a room with a book, others join by link or room code, and playback stays in sync for everyone.
 
 Requires Audiobookshelf 2.26 or newer; tested with 3.0.0.
 
-## Running
+## Credits
 
-### Docker
+abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of the original project, [0xpr03/abs-party](https://github.com/0xpr03/abs-party); thanks to its author and contributors.
 
-```sh
-docker run -d --name abs-party --restart unless-stopped -p 3456:3456 \
-  -e ABS_BASE_URL=https://abs.example.com \
-  0xpr03/abs-party:latest
-```
+This fork adds:
 
-Or with compose:
+- Support for Audiobookshelf 3.0 and its new login tokens
+- Closer sync between listeners, and fixes for rooms that never started
+- A chapter list in the room
+- Deployment from this repository with Portainer
 
-```yaml
-services:
-  abs-party:
-    image: 0xpr03/abs-party:latest
-    ports:
-      - "3456:3456"
-    environment:
-      - ABS_BASE_URL=https://abs.example.com
-    restart: unless-stopped
-```
+These changes are only available from this repository. There is no ready-made Docker image of this fork: Portainer builds it from the source code here.
 
-- Open `http://<host>:3456`, behind your HTTPS reverse proxy.
-- Images: `0xpr03/abs-party` (Docker Hub), `ghcr.io/0xpr03/abs-party`; amd64 + arm64.
-- Tags: `latest` (main), `<version>` (releases), `sha-<commit>`.
+## Install with Portainer
 
-### Portainer
+1. In Portainer, go to **Stacks > Add stack**, name it `abs-party` and choose the build method **Repository**.
+2. Fill in:
+   - **Repository URL**: `https://github.com/Bergene/abs-party`
+   - **Repository reference**: `refs/heads/main`
+   - **Compose path**: `docker-compose.yml`
+3. Under **Environment variables**, add `ABS_BASE_URL` and any of the optional ones you need:
 
-Portainer can build the image straight from this Git repository:
+   | Variable | Default | |
+   |---|---|---|
+   | `ABS_BASE_URL` | | Your Audiobookshelf address as reached from the abs-party container (**required**) |
+   | `ABS_PUBLIC_URL` | `ABS_BASE_URL` | Your Audiobookshelf address as reached from listeners' browsers, if that's a different one |
+   | `ABS_PARTY_PORT` | `3456` | Port abs-party gets on the Docker host |
 
-1. **Stacks > Add stack**, name it `abs-party`, build method **Repository**.
-2. **Repository URL**: `https://github.com/Bergene/abs-party`, **Repository reference**: `refs/heads/main`, **Compose path**: `docker-compose.yml`.
-3. Under **Environment variables** add `ABS_BASE_URL` (e.g. `https://abs.example.com`). Optional: `ABS_PUBLIC_URL`, `ABS_PARTY_PORT` (default 3456).
-4. **Deploy the stack**. The first build compiles the Rust server and takes a few minutes.
-5. Point your HTTPS reverse proxy at `<docker host>:3456`, with WebSocket support enabled (`/ws`).
+4. Choose **Deploy the stack**. The first build takes a few minutes.
+5. Open `http://<docker host>:3456` and sign in with your Audiobookshelf account.
 
-To update, open the stack and choose **Pull and redeploy**; the image is rebuilt each time.
+### Which Audiobookshelf address?
 
-### Which Audiobookshelf URL?
+Both the abs-party container and every listener's browser need to reach Audiobookshelf: the container for logins and book details, the browsers for the audio.
 
-The abs-party server calls the ABS API at `ABS_BASE_URL`, and each listener's browser streams audio directly from `ABS_PUBLIC_URL` (the same URL unless set). So:
+- **One address that works everywhere**, such as `https://abs.example.com` or `http://192.168.1.10:13378` on a home network: set only `ABS_BASE_URL`.
+- **Different addresses inside and outside**: set `ABS_BASE_URL` to the one the container can use and `ABS_PUBLIC_URL` to the one browsers can use.
+- Don't use `localhost` in `ABS_BASE_URL`: there it means the abs-party container itself, not the Docker host.
 
-- One public URL that also works from inside the container: set only `ABS_BASE_URL`.
-- ABS in the same Docker network: `ABS_BASE_URL=http://audiobookshelf:80` and `ABS_PUBLIC_URL=https://abs.example.com`. The compose file doesn't join other stacks' networks; add ABS's network to it for this.
-- `localhost` in `ABS_BASE_URL` means the abs-party container itself, not the Docker host.
-- If abs-party is served over HTTPS, the public ABS URL must be HTTPS too, or browsers block the audio.
+### HTTPS
 
-### Configuration
+To use abs-party over the internet, put it behind an HTTPS reverse proxy that points to `<docker host>:3456`, with WebSocket support enabled (`/ws`). Browsers then only play the audio if they reach Audiobookshelf over HTTPS too.
 
-| Variable | Default | |
-|---|---|---|
-| `ABS_BASE_URL` | `http://localhost:13378` | Your ABS instance as reached from the server (**required**) |
-| `ABS_PUBLIC_URL` | `ABS_BASE_URL` | Your ABS instance as reached from listeners' browsers |
-| `BIND` / `PORT` | `0.0.0.0:3456` | Listen address, or just the port |
-| `STATIC_DIR` | `./static` | Built SPA |
-| `RUST_LOG` | | e.g. `abs_party=info` |
-| `CORS_ORIGIN` | | Only if the SPA is served from a different origin |
-| `BYPASS_AUTH` | `0` | Tests only, never in production |
+### Updating
 
-### From source
-
-Development:
-
-```sh
-cd server && cargo run                    # Rust 1.85+
-cd client && npm install && npm run dev   # http://localhost:5173, proxies /api and /ws to :3456
-```
-
-Tests: `cargo test` in `server/`, `npm test` in `client/`.
-
-Docker image from source (`docker-compose.yml` builds locally; set `ABS_BASE_URL` in `.env`):
-
-```sh
-docker compose up -d --build
-```
-
-lima/nerdctl (`down` is required, `up` alone keeps the old container):
-
-```sh
-lima nerdctl compose down
-lima nerdctl compose build --no-cache
-lima nerdctl compose up -d
-```
-
-systemd: build `server/` (`cargo build --release`) and `client/` (`npm run build`, outputs to `server/static`), copy both to `/opt/abs-party`, then:
-
-```sh
-sudo useradd -r -s /sbin/nologin abs-party
-sudo mkdir -p /etc/abs-party
-sudo cp abs-party.env.example /etc/abs-party/env   # edit ABS_BASE_URL
-sudo cp abs-party.service /etc/systemd/system/
-sudo systemctl enable --now abs-party
-```
+Open the stack in Portainer and choose **Pull and redeploy**. The image is rebuilt from the latest version of this repository. Open rooms are closed by the restart.
 
 ## How it works
 
@@ -117,4 +69,17 @@ sudo systemctl enable --now abs-party
   | Pause on join / leave | on | A join pauses everyone until the newcomer has loaded and buffered, then playback resumes on its own. A leave pauses. When off, playback continues and newcomers catch up on their own |
 - **Rooms live in memory** and disappear when the last person leaves. No database.
 
-Stack: Rust (axum) server that also serves the Vue 3 SPA. See [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
+## Development
+
+Rust (axum) server that also serves the Vue 3 SPA. See [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
+
+```sh
+cd server && cargo run                    # Rust 1.85+
+cd client && npm install && npm run dev   # http://localhost:5173, proxies /api and /ws to :3456
+```
+
+Tests: `cargo test` in `server/`, `npm test` in `client/`.
+
+## License
+
+[GPL-3.0](LICENSE), like the original project.
