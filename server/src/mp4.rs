@@ -10,9 +10,12 @@
 const AAC_FRAME: u32 = 1024;
 /// Time stamps may be this far off before it's worth doing anything
 const TOLERANCE: f64 = 0.03;
-/// A bigger hole is meant to be silence, which leaving out would make everyone skip
+/// Firefox plays a hole in the time stamps as silence, Chromium skips it. Holes longer than this
+/// are filled with silent frames, so that everyone hears the pause.
 const MAX_GAP: f64 = 0.25;
 const TIMELINE_STEP: f64 = 10.0;
+
+use crate::splice::Insert;
 
 /// What a header describes: frames of equal duration, somewhere in the file that follows it.
 pub struct Track {
@@ -23,7 +26,11 @@ pub struct Track {
     pub stsd: Vec<u8>,
     pub stsc: Vec<u8>,
     pub stsz: Vec<u8>,
+    /// Where each chunk is in the file, counting the inserts
     pub chunk_offsets: Vec<u64>,
+    /// Silent frames to add. Chromium ignores frames that are further back in the file than the
+    /// audio before them, so they have to be where they're played.
+    pub inserts: Vec<Insert>,
 }
 
 pub fn b32(values: &[u32]) -> Vec<u8> {
@@ -40,36 +47,39 @@ pub fn mp4_box(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
 }
 
 impl Track {
-    /// `None` if the file is too big for the 32-bit fields we use
+    /// `None` if the file's index points outside of the file
     pub fn header(&self, file_len: u64) -> Option<Vec<u8>> {
-        let duration = u32::try_from(u64::from(self.frames) * u64::from(self.samples_per_frame)).ok()?;
-        // The offsets in the header depend on its length, which doesn't depend on the offsets
-        let len = self.build(duration, 0, 0).len() as u64;
-        let total = u32::try_from(file_len + len).ok()?;
+        let file_len = file_len + self.inserts.iter().map(Insert::len).sum::<u64>();
         if self.chunk_offsets.iter().any(|&o| o > file_len) {
             return None;
         }
-        Some(self.build(duration, total - len as u32, len))
+        // The offsets in the header depend on its length, which doesn't depend on the offsets
+        let len = self.build(0, 0).len() as u64;
+        Some(self.build(file_len, len))
     }
 
-    fn build(&self, duration: u32, file_len: u32, shift: u64) -> Vec<u8> {
+    /// All lengths are 64-bit: at 44.1 kHz, 32 bits only last for 27 hours
+    fn build(&self, file_len: u64, shift: u64) -> Vec<u8> {
+        let duration = u64::from(self.frames) * u64::from(self.samples_per_frame);
+        let (high, low) = ((duration >> 32) as u32, duration as u32);
+        const V1: u32 = 0x0100_0000;
         let rate = self.sample_rate;
         const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
-        let mvhd = b32(&[&[0, 0, 0, rate, duration, 0x10000, 0x0100_0000, 0, 0][..], &MATRIX, &[0; 6], &[2]].concat());
+        let mvhd = b32(&[&[V1, 0, 0, 0, 0, rate, high, low, 0x10000, 0x0100_0000, 0, 0][..], &MATRIX, &[0; 6], &[2]].concat());
         // Flags 7: enabled, in movie, in preview
-        let tkhd = b32(&[&[7, 0, 0, 1, 0, duration, 0, 0, 0, 0x0100_0000][..], &MATRIX, &[0, 0]].concat());
-        let mdhd = b32(&[0, 0, 0, rate, duration, 0x55c4_0000]); // language "und"
+        let tkhd = b32(&[&[V1 | 7, 0, 0, 0, 0, 1, 0, high, low, 0, 0, 0, 0x0100_0000][..], &MATRIX, &[0, 0]].concat());
+        let mdhd = b32(&[V1, 0, 0, 0, 0, rate, high, low, 0x55c4_0000]); // language "und"
         let mut hdlr = b32(&[0, 0, u32::from_be_bytes(*b"soun"), 0, 0, 0]);
         hdlr.push(0);
 
-        let offsets: Vec<u32> = self.chunk_offsets.iter().map(|&o| (o + shift) as u32).collect();
+        let offsets: Vec<u8> = self.chunk_offsets.iter().flat_map(|o| (o + shift).to_be_bytes()).collect();
         let stbl = mp4_box(b"stbl", &[
             &mp4_box(b"stsd", &[&self.stsd]),
             &mp4_box(b"stts", &[&b32(&[0, 1, self.frames, self.samples_per_frame])]),
             &mp4_box(b"stsc", &[&self.stsc]),
             &mp4_box(b"stsz", &[&self.stsz]),
-            &mp4_box(b"stco", &[&b32(&[0, offsets.len() as u32]), &b32(&offsets)]),
+            &mp4_box(b"co64", &[&b32(&[0, self.chunk_offsets.len() as u32]), &offsets]),
         ]);
         let dinf = mp4_box(b"dinf", &[&mp4_box(b"dref", &[&b32(&[0, 1]), &mp4_box(b"url ", &[&b32(&[1])])])]);
         let minf = mp4_box(b"minf", &[&mp4_box(b"smhd", &[&b32(&[0, 0])]), &dinf, &stbl]);
@@ -79,8 +89,8 @@ impl Track {
         let mut out = mp4_box(b"ftyp", &[b"M4A \0\0\x02\0M4A isomiso2"]);
         out.extend(mp4_box(b"moov", &[&mp4_box(b"mvhd", &[&mvhd]), &trak]));
         // The original file follows as the contents of this box
-        out.extend((file_len + 8).to_be_bytes());
-        out.extend(b"mdat");
+        out.extend(b32(&[1, u32::from_be_bytes(*b"mdat")]));
+        out.extend((16 + file_len).to_be_bytes());
         out
     }
 }
@@ -100,7 +110,7 @@ pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
     let table = |kind: &[u8; 4]| find(stbl, &[kind]);
 
     let stsd = table(b"stsd")?;
-    let (sample_rate, samples_per_frame) = aac_frame(stsd)?;
+    let Aac { sample_rate, samples_per_frame, channels } = aac_config(stsd)?;
     let real_frame = f64::from(samples_per_frame) / f64::from(sample_rate);
     let stsz = table(b"stsz")?;
     let frames = be32(stsz, 8)?;
@@ -114,23 +124,37 @@ pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
     let start = find(trak, &[b"edts", b"elst"]).map_or(0.0, |t| edit_start(t) / timescale);
 
     let mut timeline: Timeline = vec![[-start, 0.0]];
-    let (mut stamp, mut frame, mut worst) = (0u64, 0u64, 0f64);
+    // `played` counts the frames including the silent ones we add
+    let (mut stamp, mut frame, mut played, mut worst) = (0u64, 0u64, 0u64, 0f64);
+    // Frame number and how many silent ones go in front of it
+    let mut pauses: Vec<(u64, u64)> = Vec::new();
     for entry in table(b"stts")?.get(8..)?.chunks_exact(8) {
         let count = u64::from(be32(entry, 0)?);
         let delta = u64::from(be32(entry, 4)?);
         let step = delta as f64 / timescale;
         // The last frame may be cut short
         let is_last = frame + count >= u64::from(frames);
-        if step - real_frame > MAX_GAP && !(is_last && count == 1) {
-            return None;
-        }
+        let is_gap = step - real_frame > MAX_GAP && !(is_last && count == 1);
         let mut left = count;
         while left > 0 {
-            let n = left.min((TIMELINE_STEP / real_frame) as u64);
-            stamp += n * delta;
+            let n = if is_gap { 1 } else { left.min((TIMELINE_STEP / real_frame) as u64) };
+            stamp = stamp.checked_add(n * delta)?;
             frame += n;
+            played += n;
             left -= n;
-            let point = [stamp as f64 / timescale - start, frame as f64 * real_frame];
+            if is_gap && frame < u64::from(frames) {
+                let missing = stamp as f64 / timescale - played as f64 * real_frame;
+                let silent = (missing.min(step) / real_frame).max(0.0) as u64;
+                if silent > 0 {
+                    pauses.push((frame, silent));
+                    played += silent;
+                }
+                // More silence than audio: nonsense, not a book
+                if played > 2 * u64::from(frames) + 1000 {
+                    return None;
+                }
+            }
+            let point = [stamp as f64 / timescale - start, played as f64 * real_frame];
             if !(is_last && count == 1) {
                 worst = worst.max((point[0] + start - point[1]).abs());
             }
@@ -139,10 +163,10 @@ pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
             }
         }
     }
-    if frame != u64::from(frames) || worst <= TOLERANCE {
+    if frame != u64::from(frames) || (worst <= TOLERANCE && pauses.is_empty()) {
         return None;
     }
-    let track = Track {
+    let mut track = Track {
         sample_rate,
         samples_per_frame,
         frames,
@@ -150,8 +174,96 @@ pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
         stsc: table(b"stsc")?.to_vec(),
         stsz: stsz.to_vec(),
         chunk_offsets,
+        inserts: Vec::new(),
     };
+    if !pauses.is_empty() {
+        add_silence(&mut track, &pauses, channels)?;
+    }
     Some((track, simplify(timeline)))
+}
+
+/// Puts silent frames in front of the given ones, by splitting the chunks they're in
+fn add_silence(track: &mut Track, pauses: &[(u64, u64)], channels: u32) -> Option<()> {
+    let silent: &'static [u8] = match channels {
+        1 => &[0x00, 0xc8, 0x00, 0x80, 0x23, 0x80],
+        2 => &[0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80],
+        _ => return None,
+    };
+    let same_size = be32(&track.stsz, 4)?;
+    let size = |frame: u64| if same_size > 0 { Some(same_size) } else { be32(&track.stsz, 12 + 4 * frame as usize) };
+    // First chunk (from 1) and frames per chunk, valid until the next entry
+    let runs: Vec<(usize, u32)> = track
+        .stsc
+        .get(8..)?
+        .chunks_exact(12)
+        .map(|e| Some((be32(e, 0)? as usize, be32(e, 4)?)))
+        .collect::<Option<_>>()?;
+
+    let mut pauses = pauses.iter().copied().peekable();
+    let mut sizes = Vec::new();
+    let mut chunks: Vec<(u64, u32)> = Vec::new();
+    let mut inserts: Vec<Insert> = Vec::new();
+    let (mut frame, mut run, mut shift, mut end) = (0u64, 0, 0u64, 0u64);
+    for (i, &offset) in track.chunk_offsets.iter().enumerate() {
+        while runs.get(run + 1).is_some_and(|r| r.0 <= i + 1) {
+            run += 1;
+        }
+        if offset < end {
+            return None; // not in the order it's played
+        }
+        // Start of the chunk we're building, and of the next frame
+        let mut at = offset;
+        end = offset;
+        let mut count = 0;
+        for _ in 0..runs.get(run)?.1 {
+            if let Some((_, n)) = pauses.next_if(|p| p.0 == frame) {
+                if count > 0 {
+                    chunks.push((at + shift, count));
+                    count = 0;
+                }
+                at = end;
+                chunks.push((at + shift, n as u32));
+                sizes.extend(std::iter::repeat(silent.len() as u32).take(n as usize));
+                let insert = Insert { at, unit: silent, count: n };
+                shift += insert.len();
+                inserts.push(insert);
+            }
+            sizes.push(size(frame)?);
+            end += u64::from(size(frame)?);
+            count += 1;
+            frame += 1;
+        }
+        if count > 0 {
+            chunks.push((at + shift, count));
+        }
+    }
+    if frame != u64::from(track.frames) {
+        return None;
+    }
+    track.frames = u32::try_from(sizes.len()).ok()?;
+    track.stsz = sizes_table(&sizes);
+    track.stsc = chunk_table(chunks.iter().map(|c| c.1));
+    track.chunk_offsets = chunks.iter().map(|c| c.0).collect();
+    track.inserts = inserts;
+    Some(())
+}
+
+/// Contents of `stsz`: the size of every frame
+pub fn sizes_table(sizes: &[u32]) -> Vec<u8> {
+    [b32(&[0, 0, sizes.len() as u32]), b32(sizes)].concat()
+}
+
+/// Contents of `stsc`: the number of frames in every chunk
+pub fn chunk_table(counts: impl Iterator<Item = u32>) -> Vec<u8> {
+    let mut runs = Vec::new();
+    let mut last = 0;
+    for (i, count) in counts.enumerate() {
+        if count != last {
+            runs.extend([i as u32 + 1, count, 1]);
+            last = count;
+        }
+    }
+    [b32(&[0, runs.len() as u32 / 3]), b32(&runs)].concat()
 }
 
 /// Leaves out points that are on the line between their neighbours anyway
@@ -207,9 +319,15 @@ fn edit_start(elst: &[u8]) -> f64 {
         .unwrap_or(0) as f64
 }
 
-/// Sample rate and samples per frame as encoded, from the decoder configuration. `None` unless
-/// it's AAC (LC or HE, where the rate is that of the LC part).
-fn aac_frame(stsd: &[u8]) -> Option<(u32, u32)> {
+struct Aac {
+    sample_rate: u32,
+    samples_per_frame: u32,
+    channels: u32,
+}
+
+/// How the audio is encoded, from the decoder configuration. `None` unless it's AAC (LC or HE,
+/// where the rate is that of the LC part).
+fn aac_config(stsd: &[u8]) -> Option<Aac> {
     const RATES: [u32; 13] =
         [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
     let at = stsd.windows(4).position(|w| w == b"esds")? + 8;
@@ -228,7 +346,7 @@ fn aac_frame(stsd: &[u8]) -> Option<(u32, u32)> {
         15 => read(24)?,
         i => *RATES.get(i as usize)?,
     };
-    read(4)?; // channels
+    let channels = read(4)?;
     if object == 5 || object == 29 {
         if read(4)? == 15 {
             read(24)?;
@@ -236,7 +354,8 @@ fn aac_frame(stsd: &[u8]) -> Option<(u32, u32)> {
         object = read(5)?;
     }
     let short = read(1)? == 1;
-    (object == 2 && rate > 0).then_some((rate, if short { 960 } else { AAC_FRAME }))
+    let samples_per_frame = if short { 960 } else { AAC_FRAME };
+    (object == 2 && rate > 0).then_some(Aac { sample_rate: rate, samples_per_frame, channels })
 }
 
 /// Contents of an MPEG-4 descriptor, and what follows it
@@ -315,19 +434,43 @@ mod tests {
         let moov = find(&header, &[b"moov"]).unwrap();
         // Our own header has correct time stamps
         assert!(repair(moov).is_none());
-        let stco = find(moov, &[b"trak", b"mdia", b"minf", b"stbl", b"stco"]).unwrap();
-        assert_eq!(be32(stco, 8), Some(48 + header.len() as u32));
-        assert_eq!(be32(&header, header.len() - 8), Some(5_000_008));
+        let co64 = find(moov, &[b"trak", b"mdia", b"minf", b"stbl", b"co64"]).unwrap();
+        assert_eq!(co64[8..], (48 + header.len() as u64).to_be_bytes());
+        assert_eq!(header[header.len() - 8..], 5_000_016u64.to_be_bytes());
     }
 
     #[test]
-    fn follows_small_gaps_but_leaves_real_silence() {
+    fn handles_books_of_any_length() {
+        // 60 hours, 6 GB
+        let (track, timeline) = repair(&moov(&LC_44100, 44_100, &[[9_300_000, 1025]], None)).unwrap();
+        assert!(timeline[1][1] > 59.0 * 3600.0);
+        let header = track.header(6_000_000_000).unwrap();
+        let mdhd = find(&header, &[b"moov", b"trak", b"mdia", b"mdhd"]).unwrap();
+        assert_eq!(mdhd[24..32], (9_300_000u64 * 1024).to_be_bytes());
+        assert_eq!(header[header.len() - 8..], 6_000_000_016u64.to_be_bytes());
+    }
+
+    #[test]
+    fn follows_small_gaps_and_fills_long_ones() {
         let joined: Vec<_> = (0..20).flat_map(|_| [[2000, 1024], [1, 1024 + 2205]]).collect();
         let (_, timeline) = repair(&moov(&LC_44100, 44_100, &joined, None)).unwrap();
         let last = timeline.last().unwrap();
         assert!((last[0] - last[1] - 1.0).abs() < 1e-6, "20 gaps of 50 ms: {last:?}");
         assert!(timeline.windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] > w[0][1]));
-        assert!(repair(&moov(&LC_44100, 44_100, &[[900, 1024], [1, 88_200], [900, 1024]], None)).is_none());
+
+        // 2 s from the start of frame 899 to that of 900: 85 silent frames fit in between
+        let (track, timeline) = repair(&moov(&LC_44100, 44_100, &[[899, 1024], [1, 88_200], [900, 1024]], None)).unwrap();
+        assert_eq!(track.frames, 1800 + 85);
+        assert!(timeline.iter().all(|p| (p[0] - p[1]).abs() < 0.024), "{timeline:?}");
+        // The frames were all in one chunk, 100 bytes each, from 48
+        assert_eq!(track.chunk_offsets, [48, 90_048, 90_048 + 85 * 9]);
+        assert_eq!((track.inserts[0].at, track.inserts[0].count, track.inserts.len()), (90_048, 85, 1));
+        assert_eq!(track.stsc, b32(&[0, 3, 1, 900, 1, 2, 85, 1, 3, 900, 1]));
+        assert_eq!(be32(&track.stsz, 12 + 4 * 899), Some(100));
+        assert_eq!(be32(&track.stsz, 12 + 4 * 900), Some(9));
+        assert_eq!(be32(&track.stsz, 12 + 4 * 985), Some(100));
+        let header = track.header(1_000_000).unwrap();
+        assert_eq!(header[header.len() - 8..], (1_000_016u64 + 85 * 9).to_be_bytes());
     }
 
     #[test]

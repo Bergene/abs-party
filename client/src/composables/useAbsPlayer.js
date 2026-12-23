@@ -6,6 +6,9 @@ import { startPlaybackSession, syncProgress, closeSession, getProgress, createBo
 const SYNC_INTERVAL_MS = 10_000
 // Never exactly 1: Firefox clicks every time it switches between plain and adjusted playback
 const NORMAL_RATE = 1.0001
+// Seconds to skip when audio can't be decoded; doubled until it can
+const FIRST_SKIP = 0.5
+const MAX_SKIP = 30
 
 // ABS answers 404 for a segment it hasn't transcoded yet; hls.js would give up on that
 const HLS_FRAG_POLICY = {
@@ -51,6 +54,11 @@ export function useAbsPlayer(absBase) {
   // Track index -> { timeline } if the party server has an exact version of it, null if the
   // ordinary one is fine
   const exactTracks = new Map()
+  // What's being played: 'exact', 'original' (known to be fine) or 'unchecked'
+  const source = ref(null)
+  const unchecked = new Set()
+  // Where we went on after audio the browser couldn't decode, and how far we skipped for that
+  let damage = { resumedAt: -Infinity, skip: 0 }
   let loadId = 0
   // Seconds this device plays ahead of the room, to make up for slow speakers
   let ahead = 0
@@ -64,10 +72,24 @@ export function useAbsPlayer(absBase) {
 
   audio.addEventListener('error', () => {
     const track = tracks[trackIndex]
+    // Damaged audio, which other browsers just play on through. Skip it, but stay with the same
+    // version of the file: going back to the ordinary one would let this listener drift.
+    if (track && audio.error?.code === MediaError.MEDIA_ERR_DECODE && damage.skip < MAX_SKIP) {
+      const at = fileTime()
+      // Failing again right away: that was still the same spot
+      const skip = Math.abs(at - damage.resumedAt) < 0.3 ? damage.skip * 2 : FIRST_SKIP
+      damage = { resumedAt: at + skip, skip }
+      console.warn(`Damaged audio at ${at.toFixed(1)} s, skipping ${damage.skip} s:`, audio.error.message)
+      pendingTime = at + damage.skip
+      setSource(track)
+      if (isPlaying.value) play()
+      return
+    }
     if (track && exactTracks.get(track.index)) {
       // This browser can't play the exact version: use the ordinary one
       pendingTime = fileTime()
       exactTracks.set(track.index, null)
+      unchecked.add(track.index)
       loadDirectTrack(track)
       if (isPlaying.value) play()
       return
@@ -172,6 +194,8 @@ export function useAbsPlayer(absBase) {
       : trackUrl(absBase, sessionId.value, track)
     audio.load()
     applyRate() // load() resets it
+    source.value = exactTracks.get(track.index) ? 'exact'
+      : exactTracks.has(track.index) && !unchecked.has(track.index) ? 'original' : 'unchecked'
     const next = tracks[trackIndex + 1]
     if (next && mayNeedIndex(next) && !exactTracks.has(next.index)) prepareTrack(next)
   }
@@ -183,8 +207,17 @@ export function useAbsPlayer(absBase) {
 
   async function prepareTrack(track) {
     const session = sessionId.value
-    const exact = await prepareExactTrack(session, track)
-    if (session === sessionId.value) exactTracks.set(track.index, exact)
+    let exact = null
+    let failed = false
+    try {
+      exact = await prepareExactTrack(session, track)
+    } catch (e) {
+      console.warn(e)
+      failed = true
+    }
+    if (session !== sessionId.value) return
+    exactTracks.set(track.index, exact)
+    if (failed) unchecked.add(track.index)
   }
 
   function timelineOf(track) {
@@ -337,6 +370,9 @@ export function useAbsPlayer(absBase) {
     trackIndex = 0
     pendingTime = null
     exactTracks.clear()
+    unchecked.clear()
+    source.value = null
+    damage = { resumedAt: -Infinity, skip: 0 }
     audio.removeAttribute('src')
     audio.load()
     isPlaying.value = false
@@ -358,5 +394,5 @@ export function useAbsPlayer(absBase) {
 
   onUnmounted(close)
 
-  return { open, play, pause, seekTo, setSpeed, setNudge, setAhead, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, audio }
+  return { open, play, pause, seekTo, setSpeed, setNudge, setAhead, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, source, audio }
 }

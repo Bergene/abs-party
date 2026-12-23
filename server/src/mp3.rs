@@ -1,11 +1,12 @@
-//! Gives a variable-bitrate MP3 an exact time index.
+//! Gives an MP3 an exact time index.
 //!
 //! An MP3 has no such index, so browsers estimate where to land when they seek, each in its own
-//! way: two of them can both report 25:00 and be seconds apart. An MP4 lists every frame. So we
+//! way: two of them can both report 25:00 and be seconds apart. That goes for variable bitrates,
+//! but also for files joined from several MP3s. An MP4 lists every frame. So we
 //! find the frames once, and describe them in an MP4 header that goes in front of the untouched
 //! MP3 file; the audio itself is neither copied nor re-encoded.
 
-use crate::mp4::{b32, mp4_box, Track};
+use crate::mp4::{b32, chunk_table, mp4_box, sizes_table, Track};
 
 const FRAMES_PER_CHUNK: u32 = 40; // about a second
 const HEADER: usize = 4;
@@ -151,14 +152,6 @@ impl Scanner {
         mp4a.extend((first.sample_rate << 16).to_be_bytes());
         mp4a.extend(mp4_box(b"esds", &[&esds]));
 
-        let mut stsc = Vec::new();
-        let mut last = 0;
-        for (i, &(_, count)) in self.chunks.iter().enumerate() {
-            if count != last {
-                stsc.extend([i as u32 + 1, count, 1]);
-                last = count;
-            }
-        }
         let frames = self.sizes.len() as u32;
         let sizes: Vec<u32> = self.sizes.iter().map(|&s| u32::from(s)).collect();
         Track {
@@ -166,36 +159,13 @@ impl Scanner {
             samples_per_frame: first.samples,
             frames,
             stsd: [b32(&[0, 1]), mp4_box(b"mp4a", &[&mp4a])].concat(),
-            stsc: [b32(&[0, stsc.len() as u32 / 3]), b32(&stsc)].concat(),
-            stsz: [b32(&[0, 0, frames]), b32(&sizes)].concat(),
+            stsc: chunk_table(self.chunks.iter().map(|c| c.1)),
+            stsz: sizes_table(&sizes),
             chunk_offsets: self.chunks.iter().map(|&(at, _)| at).collect(),
+            inserts: Vec::new(),
         }
         .header(file_len)
     }
-}
-
-/// Whether these pieces from all over a file only have frames of one bitrate. Browsers find
-/// their way in such a file by themselves.
-pub fn is_constant<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> bool {
-    let mut bitrate = None;
-    for piece in pieces {
-        let mut at = 0;
-        while at + HEADER <= piece.len() {
-            // As in `scan`, only believe a frame that is followed by another
-            let next = parse_header(&piece[at..])
-                .map(|f| at + f.len)
-                .filter(|&n| piece.get(n..n + HEADER).is_some_and(|h| parse_header(h).is_some()));
-            let Some(next) = next else {
-                at += 1;
-                continue;
-            };
-            if *bitrate.get_or_insert(piece[at + 2] >> 4) != piece[at + 2] >> 4 {
-                return false;
-            }
-            at = next;
-        }
-    }
-    bitrate.is_some()
 }
 
 #[cfg(test)]
@@ -253,22 +223,13 @@ mod tests {
         assert_eq!(numbers(&whole, b"stts"), [0, 1, 6, 1152]);
         // Every chunk offset points at a frame in "header + original file"
         let mp4 = [&whole[..], &file].concat();
-        let offsets = &numbers(&whole, b"stco")[2..];
-        let starts: Vec<&[u8]> = offsets.iter().map(|&o| &mp4[o as usize..o as usize + 4]).collect();
+        let offsets = &numbers(&whole, b"co64")[2..];
+        let starts: Vec<&[u8]> = offsets.chunks(2).map(|o| &mp4[o[1] as usize..o[1] as usize + 4]).collect();
         assert_eq!(starts, [&a[..4], &c[..4], &a[..4]]);
         assert_eq!(numbers(&whole, b"stsc"), [0, 1, 1, 2, 1]);
         // The last box spans the file exactly
-        let mdat = u32::from_be_bytes(whole[whole.len() - 8..whole.len() - 4].try_into().unwrap());
-        assert_eq!(mdat as usize, file.len() + 8);
-    }
-
-    #[test]
-    fn tells_constant_from_variable_bitrate() {
-        let (a, b) = ([frame(5), frame(5), frame(5)].concat(), [frame(5), frame(9), frame(9)].concat());
-        assert!(is_constant([&a[..], &a[100..]].into_iter()));
-        assert!(!is_constant([&b[..]].into_iter()));
-        assert!(!is_constant([&a[..], &[frame(9), frame(9)].concat()].into_iter()));
-        assert!(!is_constant([&[0u8; 500][..]].into_iter()));
+        let mdat = u64::from_be_bytes(whole[whole.len() - 8..].try_into().unwrap());
+        assert_eq!(mdat as usize, file.len() + 16);
     }
 
     #[test]

@@ -141,18 +141,23 @@ export function exactTrackUrl(sessionId, track) {
 }
 
 /**
- * Asks the party server whether browsers would disagree about where they are in this track,
- * and have it indexed if so. Returns `{ timeline }` (see utils/timeline.js) for the track at
- * exactTrackUrl, or null if the ordinary URL is fine.
+ * Have the party server check whether browsers would disagree about the track's audio, and have
+ * it indexed if so. Returns `{ timeline }` (see utils/timeline.js) for the track at exactTrackUrl,
+ * or null if the ordinary URL is fine. Throws if there's no telling: listeners may drift apart.
  */
-export async function prepareExactTrack(sessionId, track) {
-  try {
-    const resp = await fetch(`/api/audio/${sessionId}/${track.index ?? 1}/prepare`)
-    const { exact, timeline } = resp.ok ? await resp.json() : {}
-    return exact ? { timeline } : null
-  } catch {
-    return null
+export async function prepareExactTrack(sessionId, track, retryDelayMs = 2000) {
+  const url = `/api/audio/${sessionId}/${track.index ?? 1}/prepare`
+  let failures = 0
+  // A big MP3 can take a while: the server answers `pending` every 20 seconds
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const result = await fetch(url).then((r) => (r.ok ? r.json() : { failed: true })).catch(() => ({ failed: true }))
+    if (result.exact) return { timeline: result.timeline }
+    if (result.pending) continue
+    if (!result.failed) return null
+    if (++failures === 3) break
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
   }
+  throw new Error("The party server couldn't check the audio file")
 }
 
 export async function syncProgress(sessionId, currentTime, timeListened) {

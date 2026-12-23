@@ -124,6 +124,23 @@ describe('follow', () => {
     }
   })
 
+  it('re-aligns at the start of a chapter, even if nothing seems wrong', () => {
+    const { player, onDesync, follow, at } = setup()
+    follow(100, 'a')
+    at(60)
+    follow(100, 'b')
+    expect(player.seekTo).not.toHaveBeenCalled() // too soon
+    at(130)
+    follow(100, 'b')
+    expect(player.seekTo).not.toHaveBeenCalled() // in the middle of a chapter
+    follow(100.01, 'c')
+    expect(player.seekTo.mock.calls).toEqual([[100.01]])
+    expect(onDesync).not.toHaveBeenCalled()
+    at(140)
+    follow(100, 'd')
+    expect(player.seekTo).toHaveBeenCalledTimes(1)
+  })
+
   it('does not interrupt audio that is still loading', () => {
     const { player, follow } = setup()
     player.hasData.mockReturnValue(false)

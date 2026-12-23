@@ -8,6 +8,7 @@ server/src/
   exact_audio.rs files browsers disagree about, with an exact time index
   mp3.rs         finds the frames of an MP3
   mp4.rs         checks MP4 time stamps, writes the MP4 header with the exact index
+  splice.rs      weaves silence into a file while it's streamed
   proxy.rs       ABS REST proxy; its route table is the allowlist
   ws_handler.rs  per-connection WebSocket loop
   hub.rs         room registry, play/pause/seek/settings handling
@@ -33,7 +34,7 @@ client/src/
 | `POST /api/abs/logout` | `{ refresh_token }`, ends the ABS session |
 | `POST /api/abs/validate-key` | Validate an ABS API key via `/api/me` (not used by the UI) |
 | `/api/abs-proxy/api/...` | ABS REST proxy. Only the routes in `proxy.rs` (others 403, wrong method 405); every segment must be `[A-Za-z0-9_-]+` |
-| `GET /api/audio/<session>/<index>/prepare` | Checks an MP3 or MP4 track and indexes it if needed; `{ exact, timeline }`, where `exact` tells whether to play `track.m4a` |
+| `GET /api/audio/<session>/<index>/prepare` | Checks an MP3 or MP4 track and indexes it if needed; `{ exact, timeline }`, where `exact` tells whether to play `track.m4a`; or `pending` / `failed` |
 | `GET /api/audio/<session>/<index>/track.m4a` | The track with an exact time index, supports ranges |
 | `GET /api/config` | `{ abs_base_url }`, the public ABS URL (runtime config for the SPA) |
 | `GET /health` | |
@@ -45,20 +46,21 @@ Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allo
 
 Drift correction compares `currentTime`, so it can't notice when browsers report the same time but play different audio. That happens with
 
-- **VBR MP3s:** there is no exact time index, and after a seek every browser estimates where it is in its own way: a fixed offset, up to seconds. ABS's HLS output has the same problem.
-- **M4Bs whose time stamps don't add up to the audio in them:** Firefox goes by the time stamps, Chromium counts the audio it has played. The offset grows, 1 ms per second for time stamps that are 0.1% off.
+- **MP3s:** there is no exact time index, and after a seek every browser estimates where it is in its own way: a fixed offset, up to seconds (with files joined from several MP3s, minutes). ABS's HLS output has the same problem.
+- **M4Bs whose time stamps don't add up to the audio in them:** Firefox goes by the time stamps and plays gaps as silence, Chromium counts the audio it has played and skips them. The offset grows: 1 ms per second for time stamps that are 0.1% off, or by the length of every gap, for example between chapters that were joined.
 
-So for every direct-play MP3 and MP4 track the client first calls `prepare`. The server looks at a few pieces of an MP3 (constant bitrate: fine as it is) or at the `moov` box of an MP4 (time stamps within 30 ms: fine). Otherwise it describes the frames, each with its real duration, in a new MP4 header (`mp3.rs`, `mp4.rs`), and serves "header + original file" as `track.m4a`, passing range requests on to ABS. Nothing is re-encoded or stored; only the header (4 bytes per frame) is cached in memory, shared by all sessions of the same file. For a VBR MP3 the whole file has to be read once.
+So for every direct-play MP3 and MP4 track the client first calls `prepare`. The server reads an MP3 once in full, or the `moov` box of an MP4 (time stamps within 30 ms and no long gaps: fine as it is). Otherwise it describes the frames, each with its real duration, in a new MP4 header (`mp3.rs`, `mp4.rs`), and serves "header + original file" as `track.m4a`, passing range requests on to ABS. Gaps over 250 ms are filled with silent AAC frames, which `splice.rs` weaves into the stream at the right place (Chromium ignores frames stored further back than the audio before them). Nothing is re-encoded or stored; only the header (4 bytes per frame) is cached in memory, shared by all sessions of the same file.
 
-ABS's chapters and progress use the file's own time stamps. For repaired MP4s `prepare` therefore also returns a `timeline` of `[file time, audio time]` points; `useAbsPlayer` translates (`utils/timeline.js`), so positions everywhere else are file times. Files with a gap over 250 ms are left alone.
+ABS's chapters and progress use the file's own time stamps. For repaired MP4s `prepare` therefore also returns a `timeline` of `[file time, audio time]` points; `useAbsPlayer` translates (`utils/timeline.js`), so positions everywhere else are file times.
 
-If indexing fails or takes over 12s, or the browser can't play the result, the client uses the ordinary URL.
+While an index takes long, `prepare` answers `pending` every 20s and the client asks again. If it fails three times (`failed`), or the browser can't play the result, the client uses the ordinary URL, and the settings dialog says that the listener may drift. Damaged audio that a browser refuses to decode is skipped, without leaving the indexed version.
 
 ## Sync model
 
 - The server keeps the authoritative `position`, `playing` and `speed` for each room and extrapolates the position while playing.
 - **Play is two-phase (ready-check):** a `play_intent` makes everyone pause, seek and buffer; each client replies `ready` once its session is open and the audio has data (`utils/playable.js`, 20s fallback); once all have replied, or after 25s, the server broadcasts `play`.
 - **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, re-aligned with the server's clock by the position in every `pong` (each 2s; the quickest recent round trip counts). Twice a second `useSyncEngine.follow()` compares the player with it: a gap over 60 ms is closed by playing 1–3% faster or slower, over 1s by a seek. It never seeks while audio is still loading, and waits longer after each seek that didn't help (8–60s); otherwise a slow connection only ever plays snippets. (The server never sends `sync`.)
+- **Re-aligning:** what a browser reports isn't always what is audible, and that difference is invisible to drift correction. A seek makes them agree again, so `follow()` does one at the start of a chapter (`alignSpot` in `utils/chapters.js`; every 15 minutes in longer ones), at most once in 2 minutes. It's the same place in the book for everyone.
 - **Playback rate:** each change of rate can be audible, so `useAbsPlayer` never plays at exactly 1 (Firefox clicks when it switches between plain and adjusted playback) and turns `preservesPitch` off unless the room has a speed set (Chromium's pitch correction distorts at small changes).
 - **Audio timing:** the device setting makes the player run ahead of the room by a fixed time. Only `useAbsPlayer` knows about it; all positions outside are room positions.
 - **Autoplay:** a browser may refuse `play()` without a user gesture (e.g. a guest opened the invite link directly). The player sets `blocked` and the room shows a "tap to listen along" button that resumes locally only.

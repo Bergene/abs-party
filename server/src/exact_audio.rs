@@ -1,6 +1,5 @@
 //! `/api/audio/*`: files that browsers disagree about get an exact time index here, so that
-//! every browser plays the same audio at the same position: MP3s with a variable bitrate (see
-//! mp3.rs) and M4Bs with wrong time stamps (mp4.rs). All other audio goes straight from ABS to
+//! every browser plays the same audio at the same position: MP3s (see mp3.rs) and M4Bs with wrong time stamps (mp4.rs). All other audio goes straight from ABS to
 //! the browser.
 //!
 //! No token needed, like ABS's own `/public/session/...`: the playback session ID is the secret.
@@ -20,31 +19,34 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    mp3::{is_constant, Scanner},
+    mp3::Scanner,
     mp4::{repair, Timeline},
+    splice::{Insert, Splicer},
     AppState,
 };
 
-/// Indexing an MP3 reads the whole file once. If that takes longer, the listener plays the file the
-/// ordinary way; the index is still finished, for the next time.
-const PREPARE_WAIT: Duration = Duration::from_secs(12);
+/// Indexing an MP3 reads the whole file once. If that takes longer than this, the client asks again;
+/// proxies in between may cut off requests that take a minute.
+const PREPARE_WAIT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// About 4 bytes per 26 ms of audio, so this holds hundreds of hours
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
 const CACHE_TRACKS: usize = 10_000;
 
-/// Pieces of an MP3 that are looked at to tell whether its bitrate is constant
-const PIECES: u64 = 8;
-const PIECE_BYTES: u64 = 16 * 1024;
+/// Enough to tell the kind of file
+const PEEK_BYTES: u64 = 16;
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
 
 struct Indexed {
     header: Bytes,
+    /// Silence to add to the file
+    inserts: Vec<Insert>,
+    /// Including the inserts
     file_len: u64,
     /// Empty if real time is the file's time
     timeline: Timeline,
@@ -93,19 +95,21 @@ pub fn router() -> Router<AppState> {
 }
 
 /// `{ exact: true, timeline }` once `track.m4a` can be played, `false` if the track should be played
-/// straight from ABS.
+/// straight from ABS. `{ pending }`: ask again. `{ failed }`: we couldn't tell, so listeners may
+/// drift apart.
 async fn prepare(State(state): State<AppState>, Path((session, index)): Path<TrackId>) -> Response {
     let found = match tokio::time::timeout(PREPARE_WAIT, indexed(&state, (session, index))).await {
         Ok(Ok(found)) => found,
         Ok(Err(e)) => {
             tracing::warn!("Could not index track {index}: {e:#}");
-            None
+            return Json(serde_json::json!({ "exact": false, "failed": true })).into_response();
         }
         Err(_) => {
-            tracing::warn!("Indexing track {index} takes long; playing it without for now");
-            None
+            tracing::info!("Still indexing track {index}");
+            return Json(serde_json::json!({ "exact": false, "pending": true })).into_response();
         }
     };
+    tracing::info!("Track {index}: {}", if found.is_some() { "exact index" } else { "played as it is" });
     let timeline = found.as_ref().map(|f| &f.timeline[..]).unwrap_or_default();
     Json(serde_json::json!({ "exact": found.is_some(), "timeline": timeline })).into_response()
 }
@@ -118,7 +122,7 @@ async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<
     // Its own task, so it completes even if this listener stops waiting
     tokio::spawn(async move {
         let source = Source { state: &state, track };
-        let (head, total, headers) = source.read(0, PIECE_BYTES).await?;
+        let (head, total, headers) = source.read(0, PEEK_BYTES).await?;
         let h = |name| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
         let file = match h(header::ETAG) {
             "" => format!("{}/{}", track.0, track.1),
@@ -128,10 +132,11 @@ async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<
         let index = || async {
             let found = match head.get(4..8) {
                 Some(b"ftyp") => index_mp4(&source, total).await?,
-                _ => index_mp3(&source, total).await?,
+                _ => index_mp3(&source).await?,
             };
-            Ok::<_, anyhow::Error>(found.map(|(header, timeline)| {
-                Arc::new(Indexed { header: header.into(), file_len: total, timeline })
+            Ok::<_, anyhow::Error>(found.map(|(header, inserts, timeline)| {
+                let file_len = total + inserts.iter().map(Insert::len).sum::<u64>();
+                Arc::new(Indexed { header: header.into(), inserts, file_len, timeline })
             }))
         };
         slot.get_or_try_init(index).await.cloned()
@@ -158,22 +163,15 @@ impl Source<'_> {
     }
 }
 
-type Found = Option<(Vec<u8>, Timeline)>;
+type Found = Option<(Vec<u8>, Vec<Insert>, Timeline)>;
 
-async fn index_mp3(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
-    let mut pieces = Vec::new();
-    for i in 0..PIECES {
-        pieces.push(source.read(total * i / PIECES, PIECE_BYTES).await?.0);
-    }
-    if is_constant(pieces.iter().map(|p| &p[..])) {
-        return Ok(None);
-    }
+async fn index_mp3(source: &Source<'_>) -> anyhow::Result<Found> {
     let mut resp = source.state.abs.session_track(source.track.0, source.track.1, None).await?.error_for_status()?;
     let mut scanner = Scanner::default();
     while let Some(data) = tokio::time::timeout(READ_TIMEOUT, resp.chunk()).await?? {
         scanner.feed(&data);
     }
-    Ok(scanner.finish().map(|header| (header, Vec::new())))
+    Ok(scanner.finish().map(|header| (header, Vec::new(), Vec::new())))
 }
 
 /// Length of a box's own header, and of the whole box, from its first 16 bytes
@@ -201,7 +199,7 @@ async fn index_mp4(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
                 break;
             }
             let (moov, ..) = source.read(at + skip, len - skip).await?;
-            return Ok(repair(&moov).and_then(|(track, timeline)| Some((track.header(total)?, timeline))));
+            return Ok(repair(&moov).and_then(|(track, timeline)| Some((track.header(total)?, track.inserts, timeline))));
         }
         at = at.saturating_add(len);
     }
@@ -236,17 +234,27 @@ async fn track(
     let part = |n: u64| n.min(head_len) as usize;
     let header_part = found.header.slice(part(start)..part(end));
     let body = if end > head_len {
-        let from = start.saturating_sub(head_len);
-        let bytes = format!("bytes={from}-{}", end - head_len - 1);
-        let resp = match state.abs.session_track(session, index, Some(&bytes)).await {
-            // 200 would be the whole file instead of the requested part
-            Ok(r) if r.status() == 206 || (from == 0 && r.status() == 200 && end == total) => r,
-            _ => return StatusCode::BAD_GATEWAY.into_response(),
-        };
-        let file = stream::try_unfold(resp, |mut resp| async move {
-            Ok::<_, reqwest::Error>(resp.chunk().await?.map(|data| (data, resp)))
-        });
-        Body::from_stream(stream::iter([Ok(header_part)]).chain(file))
+        let mut splicer = Splicer::new(&found.inserts, start.saturating_sub(head_len), end - head_len);
+        let mut first = vec![header_part];
+        first.extend(splicer.feed(Bytes::new()));
+        let first = stream::iter(first.into_iter().map(Ok::<_, reqwest::Error>));
+        let part = splicer.file.clone();
+        if part.is_empty() {
+            Body::from_stream(first)
+        } else {
+            let bytes = format!("bytes={}-{}", part.start, part.end - 1);
+            let resp = match state.abs.session_track(session, index, Some(&bytes)).await {
+                // 200 would be the whole file instead of the requested part
+                Ok(r) if r.status() == 206 || (part.start == 0 && r.status() == 200 && end == total) => r,
+                _ => return StatusCode::BAD_GATEWAY.into_response(),
+            };
+            let file = stream::try_unfold((resp, splicer), |(mut resp, mut splicer)| async move {
+                let Some(data) = resp.chunk().await? else { return Ok(None) };
+                let pieces = splicer.feed(data).into_iter().map(Ok::<_, reqwest::Error>);
+                Ok::<_, reqwest::Error>(Some((stream::iter(pieces), (resp, splicer))))
+            });
+            Body::from_stream(first.chain(file.try_flatten()))
+        }
     } else {
         Body::from(header_part)
     };

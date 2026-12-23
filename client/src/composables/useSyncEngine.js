@@ -14,6 +14,8 @@ const SEEK_ABOVE = 1
 // throws away loaded audio, so the listener would only hear snippets
 const SEEK_WAIT_MIN_MS = 8_000
 const SEEK_WAIT_MAX_MS = 60_000
+// Not more often than this, as it can be heard as a very short pause
+const REALIGN_WAIT_MS = 120_000
 // Close enough to start from what's already buffered
 const START_TOLERANCE = 0.3
 
@@ -23,6 +25,8 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
   let nudge = 0
   let lastSeekAt = -Infinity
   let seekWait = SEEK_WAIT_MIN_MS
+  let lastSpot
+  let alignedAt = now()
 
   function setNudge(value) {
     nudge = value
@@ -32,6 +36,7 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
   function handleMessage(msg) {
     switch (msg.type) {
       case 'play': {
+        lastSpot = undefined
         // Compensate for network latency: advance position by half RTT
         const latencyOffset = (rtt.value || 0) / 2000
         const targetPosition = msg.position + latencyOffset
@@ -46,6 +51,7 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
         player.pause()
         break
       case 'seek':
+        lastSpot = undefined
         player.seekTo(msg.position)
         break
       case 'speed':
@@ -54,19 +60,35 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
     }
   }
 
-  /** Call regularly during playback with the position the room is at right now. */
-  function follow(target) {
+  /**
+   * Call regularly during playback with the position the room is at right now.
+   *
+   * We can only compare what the browser says it's playing. If that isn't what comes out of the
+   * speakers (a file that browsers read differently, dropped audio), the difference is invisible
+   * here and grows. A seek makes them agree again, so we do one whenever `spot` changes: that's
+   * the same place in the book for everyone, preferably the pause before a chapter.
+   */
+  function follow(target, spot) {
     // Still loading: seeking again would only start that over
     if (!player.hasData()) return
     const gap = target - player.position()
     const off = Math.abs(gap)
     behind.value = gap
 
+    const reached = lastSpot !== undefined && spot !== lastSpot
+    lastSpot = spot
+    if (reached && now() - alignedAt >= REALIGN_WAIT_MS) {
+      alignedAt = now()
+      setNudge(0)
+      player.seekTo(target)
+      return
+    }
+
     if (off > SEEK_ABOVE) {
       const sinceSeek = now() - lastSeekAt
       if (sinceSeek >= seekWait) {
         seekWait = sinceSeek < seekWait * 2 ? Math.min(seekWait * 2, SEEK_WAIT_MAX_MS) : SEEK_WAIT_MIN_MS
-        lastSeekAt = now()
+        lastSeekAt = alignedAt = now()
         setNudge(0)
         player.seekTo(target)
         onDesync?.()

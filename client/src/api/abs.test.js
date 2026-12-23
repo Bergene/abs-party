@@ -5,6 +5,7 @@ import {
   getProgress,
   createBookmark,
   getBooksInProgress,
+  prepareExactTrack,
   startPlaybackSession,
   syncProgress,
   closeSession,
@@ -221,5 +222,26 @@ describe('getBooksInProgress', () => {
       { id: 'b', title: 'Title b', hasCover: true, progress: 0.25, progressId: 'pb' },
       { id: 'a', title: 'Title a', hasCover: true, progress: 0 },
     ])
+  })
+})
+
+describe('prepareExactTrack', () => {
+  const answers = (...list) => vi.stubGlobal('fetch', vi.fn(async () => {
+    const body = list.shift()
+    if (!body) throw new Error('offline')
+    return { ok: true, json: async () => body }
+  }))
+
+  it('waits for the index', async () => {
+    answers({ exact: false, pending: true }, { exact: false, pending: true }, { exact: true, timeline: [[0, 0], [1, 1]] })
+    expect(await prepareExactTrack('s', { index: 1 }, 0)).toEqual({ timeline: [[0, 0], [1, 1]] })
+  })
+
+  it('tells a file that is fine from a failed check', async () => {
+    answers({ exact: false, failed: true }, { exact: false, timeline: [] })
+    expect(await prepareExactTrack('s', { index: 1 }, 0)).toBeNull()
+    answers()
+    await expect(prepareExactTrack('s', { index: 1 }, 0)).rejects.toThrow()
+    expect(fetch).toHaveBeenCalledTimes(3)
   })
 })

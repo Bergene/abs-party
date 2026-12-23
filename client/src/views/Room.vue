@@ -170,6 +170,7 @@
         :keep-awake="keepAwake"
         :wake-lock-supported="wakeLock.supported"
         :behind="player.isPlaying.value ? behind : null"
+        :source="player.source.value"
         @room="updateSetting"
         @device="setPref"
         @keep-awake="setKeepAwake"
@@ -216,7 +217,7 @@ import { useWakeLock } from '../composables/useWakeLock.js'
 import { useMediaSession } from '../composables/useMediaSession.js'
 import { defaultBookmarkTitle, shortenTitle } from '../utils/title.js'
 import { createRoomClock } from '../utils/roomClock.js'
-import { chapterSpan, currentChapterIndex } from '../utils/chapters.js'
+import { alignSpot, chapterSpan, currentChapterIndex } from '../utils/chapters.js'
 import { fmt } from '../utils/time.js'
 import { whenPlayable } from '../utils/playable.js'
 import { DEFAULT_ROOM_SETTINGS, loadRoomSettings, saveRoomSettings, normalizeRoomSettings } from '../utils/roomSettings.js'
@@ -314,11 +315,21 @@ const { handleMessage: applySyncMsg, follow, behind } = useSyncEngine(player, rt
 })
 
 // Drift correction: compare against the room clock
-const driftTimer = setInterval(() => {
-  if (!playerReady.value || buffering.value || !clock.isPlaying()) return
-  if (player.isPlaying.value) follow(clock.current())
-}, DRIFT_CHECK_MS)
-onUnmounted(() => clearInterval(driftTimer))
+let lastDriftCheck = 0
+function checkDrift() {
+  if (performance.now() - lastDriftCheck < DRIFT_CHECK_MS * 0.9) return
+  lastDriftCheck = performance.now()
+  if (!playerReady.value || buffering.value || !clock.isPlaying() || !player.isPlaying.value) return
+  const target = clock.current()
+  follow(target, alignSpot(chapters.value, target))
+}
+const driftTimer = setInterval(checkDrift, DRIFT_CHECK_MS)
+// Browsers slow down timers of pages in the background, but not this event
+player.audio.addEventListener('timeupdate', checkDrift)
+onUnmounted(() => {
+  clearInterval(driftTimer)
+  player.audio.removeEventListener('timeupdate', checkDrift)
+})
 
 const currentChapter = computed(() => currentChapterIndex(chapters.value, player.currentTime.value))
 // The part of the book the progress bar covers

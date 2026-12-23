@@ -48,6 +48,7 @@
         <p v-if="behind !== null" class="note">
           Sync right now: {{ Math.abs(Math.round(behind * 1000)) }} ms {{ behind < 0 ? 'ahead of' : 'behind' }} the room
         </p>
+        <p v-if="source" class="note">Audio: {{ SOURCES[source] }}</p>
         <div class="timing">
           <label for="audio-timing">Audio timing</label>
           <output for="audio-timing">{{ timing > 0 ? '+' : '' }}{{ timing }} ms</output>
@@ -75,7 +76,14 @@ const props = defineProps({
   wakeLockSupported: Boolean,
   /** Seconds behind the room, null when not playing */
   behind: { type: Number, default: null },
+  /** See useAbsPlayer */
+  source: { type: String, default: null },
 })
+const SOURCES = {
+  exact: 'corrected index from the party server',
+  original: 'original file, checked and fine',
+  unchecked: "original file, couldn't be checked, so it may drift",
+}
 const emit = defineEmits(['close', 'room', 'device', 'keep-awake'])
 
 const dialog = ref(null)

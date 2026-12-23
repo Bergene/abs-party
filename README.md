@@ -21,7 +21,7 @@ abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of 
 
 - Listeners follow the server's clock and are normally kept within a tenth of a second, instead of only being corrected once they were seconds apart.
 - Corrections are made by playing 1–3% faster or slower, in a way that avoids clicks and static. Only gaps over a second are closed with a jump.
-- Different browsers stay in sync, also with files they disagree about: in MP3s with a variable bitrate they only guess where they are, and in M4Bs with inaccurate time stamps they drift apart by up to seconds. The party server gives such files an exact index.
+- Different browsers stay in sync, also with files they disagree about: in MP3s they only guess where they are, and in M4Bs with gaps or errors in their time stamps they drift apart by up to seconds. The party server gives such files an exact index. As a safety net, everyone re-aligns at the start of a chapter. Settings show how your player is doing.
 - An **Audio timing** setting per device, to make up for speakers that play late, such as Bluetooth ones.
 - Fixes for rooms that never started, and much less skipping on slow connections.
 
@@ -81,7 +81,7 @@ Open the stack in Portainer and choose **Pull and redeploy**. The image is rebui
 ## How it works
 
 - **Log in with your ABS account.** The party server forwards the login to ABS; there are no separate accounts. The browser keeps the ABS tokens and renews them as needed.
-- **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server only relays audio for books that ABS has to transcode, for MP3s with a variable bitrate and for M4Bs with inaccurate time stamps. It reads each of those MP3s once in full to index it, so their first start can take a few seconds longer.
+- **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server only relays audio for books that ABS has to transcode, for MP3s and for M4Bs with inaccurate time stamps. It reads each MP3 once in full to index it, so their first start can take a few seconds longer.
 - **The party server is a sync bus.** A WebSocket per listener relays play/pause/seek; play waits until everyone has buffered, and each listener keeps itself in step with the room: small gaps by playing very slightly faster or slower, gaps over 1s by jumping.
 - **ABS API calls go through a reverse proxy** (`/api/abs-proxy/*`) to avoid CORS. Only an allowlist of read and playback-session endpoints is forwarded.
 - **Chapters:** the room page lists the book's chapters. Clicking one takes everyone there and starts playing once all have loaded it.
