@@ -818,7 +818,7 @@ async fn proxy_never_forwards_admin_destructive_or_auth_endpoints() {
         ("PATCH", format!("api/me/progress/{id}")),
         ("DELETE", format!("api/me/progress/{id}")),
         ("PATCH", "api/me/progress/batch/update".into()),
-        ("GET", format!("api/me/progress/{id}/remove-from-continue-listening")),  // GET that mutates
+        ("GET", format!("api/me/series/{id}/remove-from-continue-listening")),  // GET that mutates
         ("PATCH", format!("api/me/item/{id}/bookmark")),
         ("DELETE", format!("api/me/item/{id}/bookmark/123")),
         ("POST", "api/session/local".into()),
@@ -837,6 +837,21 @@ async fn proxy_never_forwards_admin_destructive_or_auth_endpoints() {
 
     // Control: the counting fake does see an allowed request
     let (status, _, _) = proxy_request(&abs, "GET", &format!("api/items/{id}"), Some("tok")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// Changes something although it's a GET, so a mere link must not be able to trigger it
+#[tokio::test]
+async fn removing_from_continue_listening_needs_a_token() {
+    let (abs, hits) = spawn_counting_abs().await;
+    let path = "api/me/progress/09c4e9ef-c12a-432c-b92f-88cc47add86a/remove-from-continue-listening";
+
+    let (status, _, _) = proxy_request(&abs, "GET", path, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let (status, _, _) = proxy_request(&abs, "GET", path, Some("tok")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

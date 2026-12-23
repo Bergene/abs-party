@@ -27,7 +27,7 @@ abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of 
 
 **Rooms**
 
-- **Currently listening:** the books you're in the middle of, on the start page and when picking a book.
+- **Currently listening:** the books you're in the middle of, on the start page and when picking a book. ✕ takes a book off the list, in Audiobookshelf too, and keeps your progress; playing it brings it back.
 - Room codes of your own choice, such as `friday-books`.
 - Invite links that work for everyone with an account: they lead through signing in if needed, and open the room again if everyone had left.
 - **Change book** for everyone without leaving the room.

@@ -19,6 +19,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/me", get(forward))
         .route("/api/me/items-in-progress", get(forward))
         .route("/api/me/progress/:item_id", get(forward))
+        .route("/api/me/progress/:progress_id/remove-from-continue-listening", get(forward))
         .route("/api/me/item/:item_id/bookmark", post(forward))
         .route("/api/libraries", get(forward))
         .route("/api/libraries/:library_id/items", get(forward))

@@ -70,16 +70,24 @@ export async function getProgress(libraryItemId) {
 export async function getBooksInProgress() {
   const [resp, me] = await Promise.all([authFetch(`${PROXY}/api/me/items-in-progress?limit=25`), getMe()])
   if (!resp.ok) throw new Error('Failed to fetch books in progress')
-  const progress = new Map((me.mediaProgress || []).map((p) => [p.libraryItemId, p.progress]))
+  const progress = new Map((me.mediaProgress || []).map((p) => [p.libraryItemId, p]))
   const { libraryItems = [] } = await resp.json()
   return libraryItems
-    .filter((item) => item.mediaType === 'book')
+    // ABS lists books here that the user has removed from "Continue Listening"
+    .filter((item) => item.mediaType === 'book' && !progress.get(item.id)?.hideFromContinueListening)
     .map((item) => ({
       id: item.id,
       title: item.media?.metadata?.title || 'Unknown',
       hasCover: Boolean(item.media?.coverPath),
-      progress: Math.min(1, progress.get(item.id) || 0),
+      progress: Math.min(1, progress.get(item.id)?.progress || 0),
+      progressId: progress.get(item.id)?.id,
     }))
+}
+
+/** Takes a book off "Continue Listening", in ABS too. The progress is kept; playing it brings it back. */
+export async function hideFromContinueListening(progressId) {
+  const resp = await authFetch(`${PROXY}/api/me/progress/${progressId}/remove-from-continue-listening`)
+  if (!resp.ok) throw new Error('Failed to remove the book from Continue Listening')
 }
 
 export async function getBookmarks(libraryItemId) {

@@ -205,17 +205,20 @@ describe('validate-key proxy (integration shape)', () => {
 })
 
 describe('getBooksInProgress', () => {
-  it('lists books with their progress, without podcasts', async () => {
+  it('lists books with their progress, without podcasts and removed books', async () => {
     const item = (id, mediaType) => ({ id, mediaType, media: { coverPath: '/x', metadata: { title: `Title ${id}` } } })
     vi.stubGlobal('fetch', vi.fn(async (url) => ({
       ok: true,
       status: 200,
       json: async () => url.includes('items-in-progress')
-        ? { libraryItems: [item('b', 'book'), item('p', 'podcast'), item('a', 'book')] }
-        : { mediaProgress: [{ libraryItemId: 'b', progress: 0.25 }] },
+        ? { libraryItems: [item('b', 'book'), item('p', 'podcast'), item('a', 'book'), item('h', 'book')] }
+        : { mediaProgress: [
+            { id: 'pb', libraryItemId: 'b', progress: 0.25 },
+            { id: 'ph', libraryItemId: 'h', progress: 0.5, hideFromContinueListening: true },
+          ] },
     })))
     expect(await getBooksInProgress()).toEqual([
-      { id: 'b', title: 'Title b', hasCover: true, progress: 0.25 },
+      { id: 'b', title: 'Title b', hasCover: true, progress: 0.25, progressId: 'pb' },
       { id: 'a', title: 'Title a', hasCover: true, progress: 0 },
     ])
   })
