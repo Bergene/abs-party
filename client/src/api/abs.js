@@ -111,6 +111,21 @@ export function trackUrl(absBase, sessionId, track) {
   return `${absBase}/public/session/${sessionId}/track/${track.index ?? 1}`
 }
 
+/** Same track with an exact time index, served by the party server (see isVbrMp3) */
+export function exactTrackUrl(sessionId, track) {
+  return `/api/audio/${sessionId}/${track.index ?? 1}/track.m4a`
+}
+
+/** Lets the party server index the track. False: it can't, play the ordinary URL instead. */
+export async function prepareExactTrack(sessionId, track) {
+  try {
+    const resp = await fetch(`/api/audio/${sessionId}/${track.index ?? 1}/prepare`)
+    return resp.ok && (await resp.json()).exact === true
+  } catch {
+    return false
+  }
+}
+
 export async function syncProgress(sessionId, currentTime, timeListened) {
   await post(`/api/session/${sessionId}/sync`, { currentTime, timeListened })
 }

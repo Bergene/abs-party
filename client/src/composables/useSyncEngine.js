@@ -4,10 +4,10 @@
 
 const NUDGE_START = 0.06 // seconds off before we act...
 const NUDGE_STOP = 0.02 // ...and how close is close enough
-const NUDGE_SMALL = 0.03
-const NUDGE_BIG = 0.08
-const NUDGE_BIG_ABOVE = 0.5
-const SEEK_ABOVE = 1.5
+const NUDGE_SMALL = 0.01
+const NUDGE_BIG = 0.03
+const NUDGE_BIG_ABOVE = 0.2
+const SEEK_ABOVE = 1
 // A seek that didn't help (slow connection) must not be repeated right away: every seek
 // throws away loaded audio, so the listener would only hear snippets
 const SEEK_WAIT_MIN_MS = 8_000
@@ -71,7 +71,9 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
 
     const keepGoing = nudge !== 0 && Math.sign(nudge) === Math.sign(gap) && off > NUDGE_STOP
     if (keepGoing || off > NUDGE_START) {
-      setNudge(Math.sign(gap) * (off > NUDGE_BIG_ABOVE ? NUDGE_BIG : NUDGE_SMALL))
+      // Once at the big step, stay there until nearly done: the fewer changes, the better
+      const big = off > NUDGE_BIG_ABOVE || (keepGoing && Math.abs(nudge) === NUDGE_BIG && off > NUDGE_START)
+      setNudge(Math.sign(gap) * (big ? NUDGE_BIG : NUDGE_SMALL))
     } else if (nudge !== 0) {
       setNudge(0)
     }

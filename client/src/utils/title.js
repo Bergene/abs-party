@@ -9,3 +9,11 @@ export function shortenTitle(title) {
   }
   return s
 }
+
+/** Title for a bookmark the user didn't name: "Chapter 3 - 2026-01-31 20:15:00", local time */
+export function defaultBookmarkTitle(chapterTitle, date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  const stamp = `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} `
+    + `${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`
+  return chapterTitle ? `${chapterTitle} - ${stamp}` : stamp
+}

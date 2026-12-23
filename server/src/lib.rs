@@ -1,7 +1,9 @@
 pub mod abs_client;
 pub mod config;
+pub mod exact_audio;
 pub mod hub;
 pub mod models;
+pub mod mp3;
 pub mod proxy;
 pub mod room;
 pub mod ws_handler;
@@ -29,6 +31,7 @@ pub struct AppState {
     pub rooms: RoomMap,
     pub abs: Arc<AbsClient>,
     pub config: Config,
+    pub exact_audio: Arc<exact_audio::ExactAudio>,
 }
 
 fn build_cors(config: &Config) -> CorsLayer {
@@ -54,6 +57,7 @@ pub fn build_app(config: Config) -> Router {
         rooms: new_room_map(),
         abs: Arc::new(AbsClient::new(config.abs_base_url.clone())),
         config: config.clone(),
+        exact_audio: Default::default(),
     };
 
     Router::new()
@@ -63,6 +67,7 @@ pub fn build_app(config: Config) -> Router {
         .route("/api/abs/logout", post(abs_logout_proxy))
         .route("/api/abs/validate-key", post(abs_validate_key_proxy))
         .nest("/api/abs-proxy", proxy::router())
+        .nest("/api/audio", exact_audio::router())
         .route("/api/config", get(api_config))
         .route("/health", get(|| async { "ok" }))
         .fallback_service(

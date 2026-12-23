@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 
-const MAX = 5
+const MAX = 100
 
 export function useEventLog() {
   const events = ref([])

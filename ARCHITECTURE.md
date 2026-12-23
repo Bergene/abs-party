@@ -5,6 +5,8 @@
 ```
 server/src/
   lib.rs         route table, login/config handlers
+  exact_audio.rs VBR MP3s with an exact time index
+  mp3.rs         finds MP3 frames, writes the MP4 header describing them
   proxy.rs       ABS REST proxy; its route table is the allowlist
   ws_handler.rs  per-connection WebSocket loop
   hub.rs         room registry, play/pause/seek/settings handling
@@ -12,10 +14,12 @@ server/src/
   models.rs      WebSocket message types, RoomSettings
 client/src/
   views/         Home (login), BookPicker (create room), Room (player)
+  components/    SettingsDialog (room and device settings)
   composables/   useAbsPlayer (hls.js / direct play), useWebSocket, useSyncEngine
   api/abs.js     ABS REST calls via /api/abs-proxy
   api/session.js ABS tokens: storage, refresh, authFetch
   utils/roomSettings.js  last-used room settings (localStorage)
+  utils/device.js  settings of this browser (localStorage)
 ```
 
 ## HTTP routes
@@ -28,17 +32,25 @@ client/src/
 | `POST /api/abs/logout` | `{ refresh_token }`, ends the ABS session |
 | `POST /api/abs/validate-key` | Validate an ABS API key via `/api/me` (not used by the UI) |
 | `/api/abs-proxy/api/...` | ABS REST proxy. Only the routes in `proxy.rs` (others 403, wrong method 405); every segment must be `[A-Za-z0-9_-]+` |
+| `GET /api/audio/<session>/<index>/prepare` | Indexes a VBR MP3 track; `{ exact }` tells whether `track.m4a` can be played |
+| `GET /api/audio/<session>/<index>/track.m4a` | The track with an exact time index, supports ranges |
 | `GET /api/config` | `{ abs_base_url }`, the public ABS URL (runtime config for the SPA) |
 | `GET /health` | |
 | `*` | SPA, falls back to `index.html` |
 
 Covers go through the proxy too: `GET api/items/<id>/cover` is the one path allowed without a Bearer token (ABS serves covers unauthenticated and `<img>` can't send headers); no token is ever forwarded for it. Audio is loaded straight from ABS (`/public/session/<id>/track/<index>`), except books ABS has to transcode: their HLS files go through the proxy (`GET hls/<stream>/<file>`), because ABS sends no CORS headers for them. Neither needs a token while the playback session is open, so playback isn't cut off when the access token (1h by default) expires.
 
+### VBR MP3s
+
+An MP3 has no exact time index. After a seek in a variable-bitrate file, browsers estimate where they are, each in its own way: `currentTime` agrees while the audio is seconds apart, so no drift correction can notice. ABS's HLS output has the same problem. For these tracks (`utils/vbr.js`: the average bitrate isn't a valid constant one) the client calls `prepare`; the server reads the file once, finds all frames (`mp3.rs`) and from then on serves "MP4 header + original file" as `track.m4a`, passing range requests on to ABS. Nothing is re-encoded or stored; only the header (4 bytes per frame) is cached in memory, shared by all sessions of the same file. If indexing fails or takes over 12s, or the browser can't play the result, the client falls back to the ordinary URL.
+
 ## Sync model
 
 - The server keeps the authoritative `position`, `playing` and `speed` for each room and extrapolates the position while playing.
 - **Play is two-phase (ready-check):** a `play_intent` makes everyone pause, seek and buffer; each client replies `ready` once its session is open and the audio has data (`utils/playable.js`, 20s fallback); once all have replied, or after 25s, the server broadcasts `play`.
-- **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, re-aligned with the server's clock by the position in every `pong` (each 2s; the quickest recent round trip counts). Twice a second `useSyncEngine.follow()` compares the player with it: a gap over 60 ms is closed by playing 3–8% faster or slower, over 1.5s by a seek. It never seeks while audio is still loading, and waits longer after each seek that didn't help (8–60s); otherwise a slow connection only ever plays snippets. (The server never sends `sync`.)
+- **Drift correction is client-side:** each client keeps a room clock (`utils/roomClock.js`) from `room_state`/`play`/`pause`/`seek`, re-aligned with the server's clock by the position in every `pong` (each 2s; the quickest recent round trip counts). Twice a second `useSyncEngine.follow()` compares the player with it: a gap over 60 ms is closed by playing 1–3% faster or slower, over 1s by a seek. It never seeks while audio is still loading, and waits longer after each seek that didn't help (8–60s); otherwise a slow connection only ever plays snippets. (The server never sends `sync`.)
+- **Playback rate:** each change of rate can be audible, so `useAbsPlayer` never plays at exactly 1 (Firefox clicks when it switches between plain and adjusted playback) and turns `preservesPitch` off unless the room has a speed set (Chromium's pitch correction distorts at small changes).
+- **Audio timing:** the device setting makes the player run ahead of the room by a fixed time. Only `useAbsPlayer` knows about it; all positions outside are room positions.
 - **Autoplay:** a browser may refuse `play()` without a user gesture (e.g. a guest opened the invite link directly). The player sets `blocked` and the room shows a "tap to listen along" button that resumes locally only.
 - `pause`/`seek` are applied immediately and sent to everyone except the sender. A `seek` (or `pause`) while a ready-check is pending cancels that play; the play button has to be pressed again.
 - **Host** = room creator; on leave, host passes to the next participant in join order (`host_changed`).

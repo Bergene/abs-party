@@ -1,8 +1,11 @@
 import { ref, onUnmounted } from 'vue'
 import Hls from 'hls.js'
-import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl } from '../api/abs.js'
+import { isVbrMp3 } from '../utils/vbr.js'
+import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl, exactTrackUrl, prepareExactTrack } from '../api/abs.js'
 
 const SYNC_INTERVAL_MS = 10_000
+// Never exactly 1: Firefox clicks every time it switches between plain and adjusted playback
+const NORMAL_RATE = 1.0001
 
 // ABS answers 404 for a segment it hasn't transcoded yet; hls.js would give up on that
 const HLS_FRAG_POLICY = {
@@ -45,6 +48,11 @@ export function useAbsPlayer(absBase) {
   let trackIndex = 0
   // Where to go in the track that's being loaded, once it can seek
   let pendingTime = null
+  // Track index -> whether the party server has an exact version of that (VBR MP3) track
+  const exactTracks = new Map()
+  let loadId = 0
+  // Seconds this device plays ahead of the room, to make up for slow speakers
+  let ahead = 0
   let speed = 1
   let nudge = 0
 
@@ -53,7 +61,18 @@ export function useAbsPlayer(absBase) {
   let lastSyncTime = 0
   let currentItemId = null
 
-  audio.addEventListener('error', () => { failed.value = true })
+  audio.addEventListener('error', () => {
+    const track = tracks[trackIndex]
+    if (track && exactTracks.get(track.index)) {
+      // This browser can't play the exact version: use the ordinary one
+      exactTracks.set(track.index, false)
+      pendingTime ??= audio.currentTime
+      loadDirectTrack(track)
+      if (isPlaying.value) play()
+      return
+    }
+    failed.value = true
+  })
   audio.addEventListener('loadedmetadata', () => {
     failed.value = false
     if (pendingTime !== null) audio.currentTime = pendingTime
@@ -130,14 +149,47 @@ export function useAbsPlayer(absBase) {
   }
 
   function loadDirectTrack(track) {
-    audio.src = trackUrl(absBase, sessionId.value, track)
+    const id = ++loadId
+    if (isVbrMp3(track) && !exactTracks.has(track.index)) {
+      // Not audio we could play in the meantime
+      pendingTime ??= 0
+      audio.removeAttribute('src')
+      audio.load()
+      prepareTrack(track).then(() => {
+        if (id !== loadId) return
+        setSource(track)
+        if (isPlaying.value) play()
+      })
+    } else {
+      setSource(track)
+    }
+  }
+
+  function setSource(track) {
+    audio.src = exactTracks.get(track.index)
+      ? exactTrackUrl(sessionId.value, track)
+      : trackUrl(absBase, sessionId.value, track)
     audio.load()
     applyRate() // load() resets it
+    const next = tracks[trackIndex + 1]
+    if (next && isVbrMp3(next) && !exactTracks.has(next.index)) prepareTrack(next)
+  }
+
+  async function prepareTrack(track) {
+    const session = sessionId.value
+    const exact = await prepareExactTrack(session, track)
+    if (session === sessionId.value) exactTracks.set(track.index, exact)
   }
 
   /** Exact position in the book; the `currentTime` ref is only updated a few times a second */
   function position() {
-    return (tracks[trackIndex]?.startOffset ?? 0) + (pendingTime ?? audio.currentTime)
+    const played = (tracks[trackIndex]?.startOffset ?? 0) + (pendingTime ?? audio.currentTime)
+    return Math.max(0, played - ahead)
+  }
+
+  /** From the next seek on */
+  function setAhead(seconds) {
+    ahead = seconds
   }
 
   /** False while the audio at the current position is still loading */
@@ -173,7 +225,8 @@ export function useAbsPlayer(absBase) {
     blocked.value = false
   }
 
-  function seekTo(seconds) {
+  function seekTo(position) {
+    const seconds = Math.max(0, position + ahead)
     if (hls) {
       audio.currentTime = seconds
     } else if (tracks.length > 1) {
@@ -201,7 +254,7 @@ export function useAbsPlayer(absBase) {
     } else {
       audio.currentTime = seconds
     }
-    currentTime.value = seconds
+    currentTime.value = position
   }
 
   function setSpeed(rate) {
@@ -216,7 +269,10 @@ export function useAbsPlayer(absBase) {
   }
 
   function applyRate() {
-    const rate = speed * (1 + nudge)
+    const rate = speed * (1 + nudge) * NORMAL_RATE
+    // Stretching sound to keep its pitch is audible in Chromium, the pitch of a 1-3% change
+    // hardly is. A real speed setting does need it.
+    audio.preservesPitch = speed !== 1
     if (audio.playbackRate !== rate) audio.playbackRate = rate
   }
 
@@ -256,6 +312,8 @@ export function useAbsPlayer(absBase) {
     tracks = []
     trackIndex = 0
     pendingTime = null
+    loadId++ // a track still being prepared must not start
+    exactTracks.clear()
     if (sessionId.value && currentItemId) {
       const time = Math.max(0, currentTime.value)
       const ts = new Date().toISOString().slice(0, 19)
@@ -272,5 +330,5 @@ export function useAbsPlayer(absBase) {
 
   onUnmounted(close)
 
-  return { open, play, pause, seekTo, setSpeed, setNudge, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, audio }
+  return { open, play, pause, seekTo, setSpeed, setNudge, setAhead, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, audio }
 }

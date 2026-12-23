@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dismissMobileHint } from './device.js'
+import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dismissMobileHint, loadDevicePrefs, saveDevicePrefs } from './device.js'
 
 describe('device preferences', () => {
   beforeEach(() => {
@@ -24,6 +24,14 @@ describe('device preferences', () => {
     expect(loadKeepAwake(true)).toBe(false)
     saveKeepAwake(true)
     expect(loadKeepAwake(false)).toBe(true)
+  })
+
+  it('remembers device preferences and ignores broken ones', () => {
+    expect(loadDevicePrefs(true)).toEqual({ chapterProgress: false, showLog: true, audioTiming: 0, showChapters: false })
+    saveDevicePrefs({ chapterProgress: true, showLog: 'x', audioTiming: 200, showChapters: true })
+    expect(loadDevicePrefs(true)).toEqual({ chapterProgress: true, showLog: true, audioTiming: 200, showChapters: true })
+    localStorage.setItem('absPartyDevicePrefs', '{broken')
+    expect(loadDevicePrefs(false).showChapters).toBe(true)
   })
 
   it('remembers that the mobile hint was dismissed', () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { shortenTitle } from './title.js'
+import { defaultBookmarkTitle, shortenTitle } from './title.js'
 
 describe('shortenTitle', () => {
   // Simple titles — nothing to shorten
@@ -60,5 +60,17 @@ describe('shortenTitle', () => {
 
   it('handles parenthetical after a multi-colon title with a volume', () => {
     expect(shortenTitle('Moonriven: The Lost Age: Volume 2 (Abridged)')).toBe('Moonriven: Volume 2')
+  })
+})
+
+describe('defaultBookmarkTitle', () => {
+  const date = new Date(2026, 0, 5, 20, 7, 9)
+
+  it('is the chapter with a timestamp', () => {
+    expect(defaultBookmarkTitle('Chapter 3', date)).toBe('Chapter 3 - 2026-01-05 20:07:09')
+  })
+
+  it('is just the timestamp without a chapter', () => {
+    expect(defaultBookmarkTitle(undefined, date)).toBe('2026-01-05 20:07:09')
   })
 })

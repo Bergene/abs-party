@@ -844,3 +844,90 @@ async fn proxy_rejects_wrong_method_on_listed_paths() {
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
     }
 }
+
+// --- MP3s with an exact time index ---
+
+/// ABS as far as `/public/session/:id/track/:index` goes: track 1 is an MP3, track 2 isn't
+async fn spawn_fake_abs_audio() -> (String, Vec<u8>) {
+    // 10 frames of 128 and 64 kbit/s, 44.1 kHz
+    let mp3: Vec<u8> = (0..10)
+        .flat_map(|i| {
+            let (rate, len) = if i % 2 == 0 { (0x90, 417) } else { (0x50, 208) };
+            let mut frame = vec![i as u8; len];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, rate, 0xc0]);
+            frame
+        })
+        .collect();
+    let file = mp3.clone();
+    let track = move |axum::extract::Path((_, index)): axum::extract::Path<(String, u32)>, headers: axum::http::HeaderMap| {
+        let data = if index == 1 { file.clone() } else { vec![0; 3000] };
+        let range = headers.get("range").map(|r| r.to_str().unwrap().to_string());
+        async move {
+            let etag = [("etag", format!("\"file{index}\""))];
+            match range {
+                None => (StatusCode::OK, etag, data),
+                Some(r) => {
+                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let part = data[a.parse().unwrap()..=b.parse().unwrap()].to_vec();
+                    (StatusCode::PARTIAL_CONTENT, etag, part)
+                }
+            }
+        }
+    };
+    let app = axum::Router::new().route("/public/session/:id/track/:index", axum::routing::get(track));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, mp3)
+}
+
+#[tokio::test]
+async fn vbr_mp3_is_served_as_header_plus_original_file() {
+    let (abs, mp3) = spawn_fake_abs_audio().await;
+    let app = build_app(Config { abs_base_url: abs, ..test_config() });
+    let get = |path: String, range: Option<String>| {
+        let mut req = Request::builder().uri(path);
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let (parts, body) = resp.into_parts();
+            let body = http_body_util::BodyExt::collect(body).await.unwrap().to_bytes().to_vec();
+            (parts.status, parts.headers, body)
+        }
+    };
+    let id = |n: u32| format!("/api/audio/00000000-0000-4000-8000-00000000000{n}");
+
+    let (status, _, body) = get(format!("{}/1/prepare", id(1)), None).await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"exact":true}"#[..]));
+    // Another listener's session, not prepared
+    let (_, headers, whole) = get(format!("{}/1/track.m4a", id(2)), None).await;
+    assert_eq!(headers["content-type"], "audio/mp4");
+    assert!(whole.ends_with(&mp3) && whole[4..8] == *b"ftyp");
+    let head = whole.len() - mp3.len();
+
+    let last = whole.len() - 1;
+    for (range, start, end) in [
+        ("bytes=0-".to_string(), 0, last),
+        ("bytes=5-20".into(), 5, 20),
+        (format!("bytes={}-{}", head - 3, head + 700), head - 3, head + 700),
+        (format!("bytes={}-", head + 1000), head + 1000, last),
+        ("bytes=-10".into(), last - 9, last),
+    ] {
+        let (status, headers, body) = get(format!("{}/1/track.m4a", id(1)), Some(range.clone())).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(headers["content-range"], format!("bytes {start}-{end}/{}", whole.len()));
+        assert!(body == whole[start..=end], "{range}");
+    }
+    let (status, ..) = get(format!("{}/1/track.m4a", id(1)), Some(format!("bytes={}-", whole.len()))).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Not an MP3: the client is told to play it straight from ABS
+    let (_, _, body) = get(format!("{}/2/prepare", id(1)), None).await;
+    assert_eq!(body, br#"{"exact":false}"#);
+    // Anything but a session ID and a number never reaches ABS
+    let (status, ..) = get("/api/audio/..%2fapi/1/prepare".into(), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

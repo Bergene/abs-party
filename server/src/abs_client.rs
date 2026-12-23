@@ -91,6 +91,23 @@ impl AbsClient {
         Ok((resp.into(), start))
     }
 
+    /// One audio file of an open playback session; ABS serves these without a token.
+    pub async fn session_track(
+        &self,
+        session_id: Uuid,
+        index: u32,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let mut builder = self
+            .client
+            .get(format!("{}/public/session/{session_id}/track/{index}", self.base_url))
+            .header(header::ACCEPT, "*/*");
+        if let Some(range) = range {
+            builder = builder.header(header::RANGE, range);
+        }
+        Ok(builder.send().await?)
+    }
+
     /// `token: None` sends no Authorization header (for endpoints ABS serves without auth).
     pub async fn proxy_raw(
         &self,
