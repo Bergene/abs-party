@@ -1,7 +1,7 @@
 import { ref, onUnmounted } from 'vue'
 import Hls from 'hls.js'
 import { averageRate, toAudioTime, toFileTime } from '../utils/timeline.js'
-import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl, exactTrackUrl, prepareExactTrack } from '../api/abs.js'
+import { startPlaybackSession, syncProgress, closeSession, getProgress, createBookmark, hlsUrl, trackUrl, exactTrackUrl, prepareExactTrack, findQuietMoment } from '../api/abs.js'
 
 const SYNC_INTERVAL_MS = 10_000
 // Never exactly 1: Firefox clicks every time it switches between plain and adjusted playback
@@ -235,6 +235,16 @@ export function useAbsPlayer(absBase) {
     return Math.max(0, played - ahead)
   }
 
+  /** The quietest moment between two positions in the book, or null */
+  async function findQuiet(from, to) {
+    const middle = (from + to) / 2
+    const track = tracks.findLast((t) => t.startOffset <= middle)
+    if (!track || !mayNeedIndex(track)) return null
+    const start = track.startOffset
+    const at = await findQuietMoment(sessionId.value, track, Math.max(0, from - start), Math.min(track.duration, to - start))
+    return at === null ? null : start + at - ahead
+  }
+
   /** From the next seek on */
   function setAhead(seconds) {
     ahead = seconds
@@ -394,5 +404,5 @@ export function useAbsPlayer(absBase) {
 
   onUnmounted(close)
 
-  return { open, play, pause, seekTo, setSpeed, setNudge, setAhead, setVolume, close, position, hasData, currentTime, duration, volume, isPlaying, blocked, failed, source, audio }
+  return { open, play, pause, seekTo, setSpeed, setNudge, setAhead, setVolume, close, position, hasData, findQuiet, currentTime, duration, volume, isPlaying, blocked, failed, source, audio }
 }

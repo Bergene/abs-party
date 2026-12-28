@@ -1,6 +1,6 @@
 [package]
 name = "abs-party"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [lib]
@@ -27,6 +27,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 bytes = "1"
+symphonia-core = "0.5"
+symphonia-codec-aac = "0.5"
+symphonia-bundle-mp3 = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

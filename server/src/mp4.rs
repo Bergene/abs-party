@@ -100,28 +100,15 @@ pub type Timeline = Vec<[f64; 2]>;
 
 /// Checks a file's `moov` contents. `None`: the time stamps are fine, or it's nothing we know.
 pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
-    let trak = boxes(moov)
-        .filter(|(kind, _)| kind == b"trak")
-        .map(|(_, trak)| trak)
-        .find(|trak| find(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"soun")))?;
-    let mdhd = find(trak, &[b"mdia", b"mdhd"])?;
-    let timescale = f64::from(be32(mdhd, if *mdhd.first()? == 1 { 20 } else { 12 })?);
-    let stbl = find(trak, &[b"mdia", b"minf", b"stbl"])?;
+    let Audio { timescale, start, stbl } = audio(moov)?;
     let table = |kind: &[u8; 4]| find(stbl, &[kind]);
 
     let stsd = table(b"stsd")?;
-    let Aac { sample_rate, samples_per_frame, channels } = aac_config(stsd)?;
+    let Codec::Aac(Aac { sample_rate, samples_per_frame, channels }) = codec_of(stsd)? else { return None };
     let real_frame = f64::from(samples_per_frame) / f64::from(sample_rate);
     let stsz = table(b"stsz")?;
     let frames = be32(stsz, 8)?;
-    let chunk_offsets: Vec<u64> = match (table(b"stco"), table(b"co64")) {
-        (Some(t), _) => t.get(8..)?.chunks_exact(4).map(|c| u64::from(u32::from_be_bytes(c.try_into().unwrap()))).collect(),
-        (_, Some(t)) => t.get(8..)?.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())).collect(),
-        _ => return None,
-    };
-
-    // The file's own times start after the encoder's run-in, if it says so
-    let start = find(trak, &[b"edts", b"elst"]).map_or(0.0, |t| edit_start(t) / timescale);
+    let chunk_offsets = chunk_offsets(stbl)?;
 
     let mut timeline: Timeline = vec![[-start, 0.0]];
     // `played` counts the frames including the silent ones we add
@@ -182,6 +169,117 @@ pub fn repair(moov: &[u8]) -> Option<(Track, Timeline)> {
     Some((track, simplify(timeline)))
 }
 
+/// Contents of the `moov` box of a header we made
+pub fn moov(header: &[u8]) -> Option<&[u8]> {
+    find(header, &[b"moov"])
+}
+
+/// The audio track of a file
+struct Audio<'a> {
+    timescale: f64,
+    /// The file's own times start after the encoder's run-in, if it says so (in seconds)
+    start: f64,
+    stbl: &'a [u8],
+}
+
+fn audio(moov: &[u8]) -> Option<Audio<'_>> {
+    let trak = boxes(moov)
+        .filter(|(kind, _)| kind == b"trak")
+        .map(|(_, trak)| trak)
+        .find(|trak| find(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"soun")))?;
+    let mdhd = find(trak, &[b"mdia", b"mdhd"])?;
+    let timescale = f64::from(be32(mdhd, if *mdhd.first()? == 1 { 20 } else { 12 })?);
+    let start = find(trak, &[b"edts", b"elst"]).map_or(0.0, |t| edit_start(t) / timescale);
+    (timescale > 0.0).then_some(Audio { timescale, start, stbl: find(trak, &[b"mdia", b"minf", b"stbl"])? })
+}
+
+fn chunk_offsets(stbl: &[u8]) -> Option<Vec<u64>> {
+    Some(match (find(stbl, &[b"stco"]), find(stbl, &[b"co64"])) {
+        (Some(t), _) => t.get(8..)?.chunks_exact(4).map(|c| u64::from(u32::from_be_bytes(c.try_into().unwrap()))).collect(),
+        (_, Some(t)) => t.get(8..)?.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())).collect(),
+        _ => return None,
+    })
+}
+
+/// First chunk (from 1) and frames per chunk, valid until the next entry
+fn chunk_runs(stsc: &[u8]) -> Option<Vec<(usize, u32)>> {
+    stsc.get(8..)?.chunks_exact(12).map(|e| Some((be32(e, 0)? as usize, be32(e, 4)?))).collect()
+}
+
+fn frame_size(stsz: &[u8], frame: u64) -> Option<u32> {
+    match be32(stsz, 4)? {
+        0 => be32(stsz, 12 + 4 * frame as usize),
+        same => Some(same),
+    }
+}
+
+/// How the audio in a file is encoded, if that's something we know
+pub fn codec(moov: &[u8]) -> Option<Codec> {
+    codec_of(find(audio(moov)?.stbl, &[b"stsd"])?)
+}
+
+pub struct Frame {
+    /// In seconds, according to the file
+    pub time: f64,
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// The audio frames that start in this part of the file's time
+pub fn frames_between(moov: &[u8], from: f64, to: f64) -> Option<Vec<Frame>> {
+    let Audio { timescale, start, stbl } = audio(moov)?;
+    let mut times = Vec::new();
+    let (mut stamp, mut frame, mut first) = (0u64, 0u64, 0u64);
+    'all: for entry in find(stbl, &[b"stts"])?.get(8..)?.chunks_exact(8) {
+        let (count, delta) = (u64::from(be32(entry, 0)?), u64::from(be32(entry, 4)?));
+        let end = stamp.checked_add(count.checked_mul(delta)?)?;
+        if end as f64 / timescale - start <= from {
+            (stamp, frame) = (end, frame + count);
+            continue;
+        }
+        for _ in 0..count {
+            let time = stamp as f64 / timescale - start;
+            if time >= to || times.len() > 100_000 {
+                break 'all;
+            }
+            if time >= from {
+                if times.is_empty() {
+                    first = frame;
+                }
+                times.push(time);
+            }
+            stamp += delta;
+            frame += 1;
+        }
+    }
+
+    let stsz = find(stbl, &[b"stsz"])?;
+    let runs = chunk_runs(find(stbl, &[b"stsc"])?)?;
+    let last = first + times.len() as u64;
+    let mut found = Vec::with_capacity(times.len());
+    let (mut frame, mut run) = (0u64, 0);
+    for (i, mut offset) in chunk_offsets(stbl)?.into_iter().enumerate() {
+        while runs.get(run + 1).is_some_and(|r| r.0 <= i + 1) {
+            run += 1;
+        }
+        let end = frame + u64::from(runs.get(run)?.1);
+        if end > first {
+            for f in frame..end.min(last) {
+                let size = frame_size(stsz, f)?;
+                if f >= first {
+                    found.push(Frame { time: times[(f - first) as usize], offset, size });
+                }
+                offset = offset.checked_add(u64::from(size))?;
+            }
+        }
+        frame = end;
+        if frame >= last {
+            break;
+        }
+    }
+    Some(found)
+}
+
 /// Puts silent frames in front of the given ones, by splitting the chunks they're in
 fn add_silence(track: &mut Track, pauses: &[(u64, u64)], channels: u32) -> Option<()> {
     let silent: &'static [u8] = match channels {
@@ -189,15 +287,8 @@ fn add_silence(track: &mut Track, pauses: &[(u64, u64)], channels: u32) -> Optio
         2 => &[0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80],
         _ => return None,
     };
-    let same_size = be32(&track.stsz, 4)?;
-    let size = |frame: u64| if same_size > 0 { Some(same_size) } else { be32(&track.stsz, 12 + 4 * frame as usize) };
-    // First chunk (from 1) and frames per chunk, valid until the next entry
-    let runs: Vec<(usize, u32)> = track
-        .stsc
-        .get(8..)?
-        .chunks_exact(12)
-        .map(|e| Some((be32(e, 0)? as usize, be32(e, 4)?)))
-        .collect::<Option<_>>()?;
+    let size = |frame: u64| frame_size(&track.stsz, frame);
+    let runs = chunk_runs(&track.stsc)?;
 
     let mut pauses = pauses.iter().copied().peekable();
     let mut sizes = Vec::new();
@@ -319,23 +410,39 @@ fn edit_start(elst: &[u8]) -> f64 {
         .unwrap_or(0) as f64
 }
 
-struct Aac {
-    sample_rate: u32,
-    samples_per_frame: u32,
-    channels: u32,
+const RATES: [u32; 13] =
+    [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+
+pub enum Codec {
+    /// LC, or the LC part of HE
+    Aac(Aac),
+    Mp3,
 }
 
-/// How the audio is encoded, from the decoder configuration. `None` unless it's AAC (LC or HE,
-/// where the rate is that of the LC part).
-fn aac_config(stsd: &[u8]) -> Option<Aac> {
-    const RATES: [u32; 13] =
-        [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+pub struct Aac {
+    pub sample_rate: u32,
+    pub samples_per_frame: u32,
+    pub channels: u32,
+}
+
+impl Aac {
+    /// Decoder configuration for just the LC part
+    pub fn config(&self) -> Option<[u8; 2]> {
+        let rate = RATES.iter().position(|&r| r == self.sample_rate)? as u16;
+        Some((2 << 11 | rate << 7 | (self.channels as u16) << 3).to_be_bytes())
+    }
+}
+
+/// How the audio is encoded, from the decoder configuration
+fn codec_of(stsd: &[u8]) -> Option<Codec> {
     let at = stsd.windows(4).position(|w| w == b"esds")? + 8;
     let (es, _) = descriptor(stsd.get(at..)?, 3)?;
     // ID and flags; the optional fields they announce aren't used in files
     let (decoder, _) = descriptor(es.get(3..).filter(|_| es[2] & 0xe0 == 0)?, 4)?;
-    if decoder.first() != Some(&0x40) {
-        return None;
+    match decoder.first()? {
+        0x40 => {}
+        0x69 | 0x6b => return Some(Codec::Mp3),
+        _ => return None,
     }
     let (config, _) = descriptor(decoder.get(13..)?, 5)?;
 
@@ -355,7 +462,7 @@ fn aac_config(stsd: &[u8]) -> Option<Aac> {
     }
     let short = read(1)? == 1;
     let samples_per_frame = if short { 960 } else { AAC_FRAME };
-    (object == 2 && rate > 0).then_some(Aac { sample_rate: rate, samples_per_frame, channels })
+    (object == 2 && rate > 0).then_some(Codec::Aac(Aac { sample_rate: rate, samples_per_frame, channels }))
 }
 
 /// Contents of an MPEG-4 descriptor, and what follows it
@@ -474,6 +581,17 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_frames_of_a_moment() {
+        // Frames of 100 bytes in one chunk from 48; time starts at the second one
+        let file = moov(&LC_44100, 44_100, &[[500, 1024], [500, 1024]], Some(1024));
+        let len = 1024.0 / 44_100.0;
+        let found = frames_between(&file, 498.5 * len, 501.5 * len).unwrap();
+        let frames: Vec<_> = found.iter().map(|f| ((f.time / len).round() as u32, f.offset, f.size)).collect();
+        assert_eq!(frames, [(499, 50_048, 100), (500, 50_148, 100), (501, 50_248, 100)]);
+        assert!(frames_between(&file, 1e6, 2e6).unwrap().is_empty());
+    }
+
+    #[test]
     fn survives_nonsense() {
         let good = moov(&LC_44100, 44_100, &[[43_000, 1025]], Some(0));
         for cut in 0..good.len() {
@@ -481,6 +599,7 @@ mod tests {
             let mut broken = good.clone();
             broken[cut] ^= 0xff;
             repair(&broken);
+            frames_between(&broken, 1.0, 5.0);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! `/api/audio/*`: files that browsers disagree about get an exact time index here, so that
-//! every browser plays the same audio at the same position: MP3s (see mp3.rs) and M4Bs with wrong time stamps (mp4.rs). All other audio goes straight from ABS to
-//! the browser.
+//! every browser plays the same audio at the same position: MP3s (see mp3.rs) and M4Bs with wrong
+//! time stamps (mp4.rs). All other audio goes straight from ABS to the browser. For either kind we
+//! look for quiet moments (quiet.rs).
 //!
 //! No token needed, like ABS's own `/public/session/...`: the playback session ID is the secret.
 
@@ -12,7 +13,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -25,7 +26,8 @@ use uuid::Uuid;
 
 use crate::{
     mp3::Scanner,
-    mp4::{repair, Timeline},
+    mp4::{self, repair, Timeline},
+    quiet::quietest,
     splice::{Insert, Splicer},
     AppState,
 };
@@ -41,8 +43,21 @@ const CACHE_TRACKS: usize = 10_000;
 /// Enough to tell the kind of file
 const PEEK_BYTES: u64 = 16;
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest stretch to look for a quiet moment in, in seconds, and in bytes
+const MAX_QUIET_SPAN: f64 = 180.0;
+const MAX_QUIET_BYTES: u64 = 32 * 1024 * 1024;
 
+/// What we know about a file
 struct Indexed {
+    /// `None`: browsers can play the file as it is, or we can't help
+    exact: Option<Exact>,
+    /// `moov` contents describing the file; empty if we can't make sense of it
+    moov: Bytes,
+    /// What to subtract from the offsets in `moov`
+    shift: u64,
+}
+
+struct Exact {
     header: Bytes,
     /// Silence to add to the file
     inserts: Vec<Insert>,
@@ -52,8 +67,7 @@ struct Indexed {
     timeline: Timeline,
 }
 
-/// `None` in the cell: browsers can play the file as it is, or we can't help
-type Slot = Arc<OnceCell<Option<Arc<Indexed>>>>;
+type Slot = Arc<OnceCell<Arc<Indexed>>>;
 type TrackId = (Uuid, u32);
 
 #[derive(Default)]
@@ -67,7 +81,7 @@ struct Cache {
 }
 
 impl ExactAudio {
-    fn get(&self, track: &TrackId) -> Option<Option<Arc<Indexed>>> {
+    fn get(&self, track: &TrackId) -> Option<Arc<Indexed>> {
         let cache = self.0.lock().unwrap();
         cache.files.get(cache.tracks.get(track)?)?.get().cloned()
     }
@@ -77,7 +91,7 @@ impl ExactAudio {
         let used: usize = cache
             .files
             .values()
-            .filter_map(|s| s.get()?.as_ref().map(|i| i.header.len()))
+            .filter_map(|s| s.get().map(|i| i.moov.len() + i.exact.as_ref().map_or(0, |e| e.header.len())))
             .sum();
         // Rare, and whatever is still playing is simply indexed again
         if used > CACHE_BYTES || cache.tracks.len() > CACHE_TRACKS {
@@ -91,12 +105,13 @@ impl ExactAudio {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/:session_id/:index/prepare", get(prepare))
+        .route("/:session_id/:index/quiet", get(quiet))
         .route("/:session_id/:index/track.m4a", get(track))
 }
 
 /// `{ exact: true, timeline }` once `track.m4a` can be played, `false` if the track should be played
-/// straight from ABS. `{ pending }`: ask again. `{ failed }`: we couldn't tell, so listeners may
-/// drift apart.
+/// straight from ABS. `checked: false` means that we don't know this kind of audio, so listeners may
+/// drift apart. `{ pending }`: ask again. `{ failed }`: something went wrong.
 async fn prepare(State(state): State<AppState>, Path((session, index)): Path<TrackId>) -> Response {
     let found = match tokio::time::timeout(PREPARE_WAIT, indexed(&state, (session, index))).await {
         Ok(Ok(found)) => found,
@@ -109,12 +124,51 @@ async fn prepare(State(state): State<AppState>, Path((session, index)): Path<Tra
             return Json(serde_json::json!({ "exact": false, "pending": true })).into_response();
         }
     };
-    tracing::info!("Track {index}: {}", if found.is_some() { "exact index" } else { "played as it is" });
-    let timeline = found.as_ref().map(|f| &f.timeline[..]).unwrap_or_default();
-    Json(serde_json::json!({ "exact": found.is_some(), "timeline": timeline })).into_response()
+    let checked = mp4::codec(&found.moov).is_some();
+    tracing::info!("Track {index}: {}", match (&found.exact, checked) {
+        (Some(_), _) => "exact index",
+        (None, true) => "played as it is",
+        (None, false) => "unknown kind of audio, played as it is",
+    });
+    let timeline = found.exact.as_ref().map(|e| &e.timeline[..]).unwrap_or_default();
+    Json(serde_json::json!({ "exact": found.exact.is_some(), "checked": checked, "timeline": timeline })).into_response()
 }
 
-async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<Indexed>>> {
+#[derive(serde::Deserialize)]
+struct Span {
+    from: f64,
+    to: f64,
+}
+
+/// `{ at }`: the quietest moment between two times in the file, `null` if we can't tell
+async fn quiet(State(state): State<AppState>, Path(track): Path<TrackId>, Query(span): Query<Span>) -> Response {
+    if !(span.to > span.from && span.to - span.from <= MAX_QUIET_SPAN) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let at = find_quiet(&state, track, span).await.unwrap_or_else(|e| {
+        tracing::warn!("Could not look for a quiet moment: {e:#}");
+        None
+    });
+    Json(serde_json::json!({ "at": at })).into_response()
+}
+
+async fn find_quiet(state: &AppState, track: TrackId, span: Span) -> anyhow::Result<Option<f64>> {
+    let found = indexed(state, track).await?;
+    let Some(codec) = mp4::codec(&found.moov) else { return Ok(None) };
+    let mut frames = mp4::frames_between(&found.moov, span.from, span.to).unwrap_or_default();
+    for f in &mut frames {
+        f.offset = f.offset.saturating_sub(found.shift);
+    }
+    let start = frames.iter().map(|f| f.offset).min().unwrap_or(0);
+    let end = frames.iter().map(|f| f.offset + u64::from(f.size)).max().unwrap_or(0);
+    if start >= end || end - start > MAX_QUIET_BYTES {
+        return Ok(None);
+    }
+    let (data, ..) = Source { state, track }.read(start, end - start).await?;
+    Ok(tokio::task::spawn_blocking(move || quietest(&codec, &frames, &data, start)).await?)
+}
+
+async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Arc<Indexed>> {
     if let Some(known) = state.exact_audio.get(&track) {
         return Ok(known);
     }
@@ -132,12 +186,9 @@ async fn indexed(state: &AppState, track: TrackId) -> anyhow::Result<Option<Arc<
         let index = || async {
             let found = match head.get(4..8) {
                 Some(b"ftyp") => index_mp4(&source, total).await?,
-                _ => index_mp3(&source).await?,
+                _ => index_mp3(&source, total).await?,
             };
-            Ok::<_, anyhow::Error>(found.map(|(header, inserts, timeline)| {
-                let file_len = total + inserts.iter().map(Insert::len).sum::<u64>();
-                Arc::new(Indexed { header: header.into(), inserts, file_len, timeline })
-            }))
+            Ok::<_, anyhow::Error>(Arc::new(found))
         };
         slot.get_or_try_init(index).await.cloned()
     })
@@ -163,16 +214,20 @@ impl Source<'_> {
     }
 }
 
-type Found = Option<(Vec<u8>, Vec<Insert>, Timeline)>;
-
-async fn index_mp3(source: &Source<'_>) -> anyhow::Result<Found> {
+async fn index_mp3(source: &Source<'_>, total: u64) -> anyhow::Result<Indexed> {
     let mut resp = source.state.abs.session_track(source.track.0, source.track.1, None).await?.error_for_status()?;
     let mut scanner = Scanner::default();
     while let Some(data) = tokio::time::timeout(READ_TIMEOUT, resp.chunk()).await?? {
         scanner.feed(&data);
     }
-    Ok(scanner.finish().map(|header| (header, Vec::new(), Vec::new())))
+    let Some(header) = scanner.finish().map(Bytes::from) else { return Ok(UNKNOWN) };
+    let moov = mp4::moov(&header).map(|m| header.slice_ref(m)).unwrap_or_default();
+    let shift = header.len() as u64;
+    let exact = Exact { header, inserts: Vec::new(), file_len: total, timeline: Vec::new() };
+    Ok(Indexed { exact: Some(exact), moov, shift })
 }
+
+const UNKNOWN: Indexed = Indexed { exact: None, moov: Bytes::new(), shift: 0 };
 
 /// Length of a box's own header, and of the whole box, from its first 16 bytes
 fn box_size(head: &[u8], rest_of_file: u64) -> Option<(u64, u64)> {
@@ -186,7 +241,7 @@ fn box_size(head: &[u8], rest_of_file: u64) -> Option<(u64, u64)> {
 }
 
 /// Only reads the file's own index, wherever that is
-async fn index_mp4(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
+async fn index_mp4(source: &Source<'_>, total: u64) -> anyhow::Result<Indexed> {
     let mut at = 0;
     while at + 16 <= total {
         let (head, ..) = source.read(at, 16).await?;
@@ -199,11 +254,15 @@ async fn index_mp4(source: &Source<'_>, total: u64) -> anyhow::Result<Found> {
                 break;
             }
             let (moov, ..) = source.read(at + skip, len - skip).await?;
-            return Ok(repair(&moov).and_then(|(track, timeline)| Some((track.header(total)?, track.inserts, timeline))));
+            let exact = repair(&moov).and_then(|(track, timeline)| {
+                let file_len = total + track.inserts.iter().map(Insert::len).sum::<u64>();
+                Some(Exact { header: track.header(total)?.into(), inserts: track.inserts, file_len, timeline })
+            });
+            return Ok(Indexed { exact, moov, shift: 0 });
         }
         at = at.saturating_add(len);
     }
-    Ok(None)
+    Ok(UNKNOWN)
 }
 
 /// The header we made up, followed by the file as ABS has it.
@@ -212,11 +271,11 @@ async fn track(
     Path((session, index)): Path<TrackId>,
     headers: HeaderMap,
 ) -> Response {
-    let found = match indexed(&state, (session, index)).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+    let indexed = match indexed(&state, (session, index)).await {
+        Ok(indexed) => indexed,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
+    let Some(found) = &indexed.exact else { return StatusCode::NOT_FOUND.into_response() };
     let head_len = found.header.len() as u64;
     let total = head_len + found.file_len;
 

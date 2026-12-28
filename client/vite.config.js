@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { version } from './package.json'
 
 // The dev server URL for the Rust backend. Override with VITE_DEV_API_URL if
 // running the backend on a non-default port.
@@ -8,6 +9,11 @@ const backendWs = backendUrl.replace(/^http/, 'ws')
 
 export default defineConfig({
   plugins: [vue()],
+  // Shown in the settings, to tell whether an update has arrived
+  define: {
+    __APP_VERSION__: JSON.stringify(version),
+    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+  },
   build: {
     outDir: '../server/static',
     emptyOutDir: true,

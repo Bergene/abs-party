@@ -4,8 +4,8 @@ import { ref } from 'vue'
 // Small gaps are closed by playing slightly faster or slower, which is barely audible;
 // only a big gap is worth the interruption of a seek.
 
-const NUDGE_START = 0.06 // seconds off before we act...
-const NUDGE_STOP = 0.02 // ...and how close is close enough
+const NUDGE_START = 0.03 // seconds off before we act...
+const NUDGE_STOP = 0.01 // ...and how close is close enough
 const NUDGE_SMALL = 0.01
 const NUDGE_BIG = 0.03
 const NUDGE_BIG_ABOVE = 0.2
@@ -33,6 +33,11 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
     player.setNudge(value)
   }
 
+  function seekTo(position) {
+    alignedAt = now()
+    player.seekTo(position)
+  }
+
   function handleMessage(msg) {
     switch (msg.type) {
       case 'play': {
@@ -41,18 +46,18 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
         const latencyOffset = (rtt.value || 0) / 2000
         const targetPosition = msg.position + latencyOffset
         setNudge(0)
-        if (Math.abs(targetPosition - player.position()) > START_TOLERANCE) player.seekTo(targetPosition)
+        if (Math.abs(targetPosition - player.position()) > START_TOLERANCE) seekTo(targetPosition)
         player.play()
         break
       }
       case 'pause':
         setNudge(0)
-        player.seekTo(msg.position)
+        seekTo(msg.position)
         player.pause()
         break
       case 'seek':
         lastSpot = undefined
-        player.seekTo(msg.position)
+        seekTo(msg.position)
         break
       case 'speed':
         player.setSpeed(msg.rate)
@@ -65,8 +70,8 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
    *
    * We can only compare what the browser says it's playing. If that isn't what comes out of the
    * speakers (a file that browsers read differently, dropped audio), the difference is invisible
-   * here and grows. A seek makes them agree again, so we do one whenever `spot` changes: that's
-   * the same place in the book for everyone, preferably the pause before a chapter.
+   * here and grows. A seek makes them agree again, so we do one whenever `spot` changes: at the
+   * start of a chapter, or in a quiet moment (see utils/alignPlan.js).
    */
   function follow(target, spot) {
     // Still loading: seeking again would only start that over
@@ -78,9 +83,8 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
     const reached = lastSpot !== undefined && spot !== lastSpot
     lastSpot = spot
     if (reached && now() - alignedAt >= REALIGN_WAIT_MS) {
-      alignedAt = now()
       setNudge(0)
-      player.seekTo(target)
+      seekTo(target)
       return
     }
 
@@ -88,9 +92,9 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
       const sinceSeek = now() - lastSeekAt
       if (sinceSeek >= seekWait) {
         seekWait = sinceSeek < seekWait * 2 ? Math.min(seekWait * 2, SEEK_WAIT_MAX_MS) : SEEK_WAIT_MIN_MS
-        lastSeekAt = alignedAt = now()
+        lastSeekAt = now()
         setNudge(0)
-        player.seekTo(target)
+        seekTo(target)
         onDesync?.()
         return
       }

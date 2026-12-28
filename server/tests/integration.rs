@@ -946,7 +946,7 @@ async fn vbr_mp3_is_served_as_header_plus_original_file() {
     let id = |n: u32| format!("/api/audio/00000000-0000-4000-8000-00000000000{n}");
 
     let (status, _, body) = get(format!("{}/1/prepare", id(1)), None).await;
-    assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"exact":true,"timeline":[]}"#[..]));
+    assert_eq!((status, &body[..]), (StatusCode::OK, &br#"{"checked":true,"exact":true,"timeline":[]}"#[..]));
     // Another listener's session, not prepared
     let (_, headers, whole) = get(format!("{}/1/track.m4a", id(2)), None).await;
     assert_eq!(headers["content-type"], "audio/mp4");
@@ -971,7 +971,14 @@ async fn vbr_mp3_is_served_as_header_plus_original_file() {
 
     // Not an MP3: the client is told to play it straight from ABS
     let (_, _, body) = get(format!("{}/2/prepare", id(1)), None).await;
-    assert_eq!(body, br#"{"exact":false,"timeline":[]}"#);
+    assert_eq!(body, br#"{"checked":false,"exact":false,"timeline":[]}"#);
+
+    let (_, _, body) = get(format!("{}/2/quiet?from=0&to=60", id(1)), None).await;
+    assert_eq!(body, br#"{"at":null}"#);
+    for span in ["from=0&to=9999", "from=5&to=5", "from=NaN&to=5", "from=1"] {
+        let (status, ..) = get(format!("{}/1/quiet?{span}", id(1)), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{span}");
+    }
     // Anything but a session ID and a number never reaches ABS
     let (status, ..) = get("/api/audio/..%2fapi/1/prepare".into(), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

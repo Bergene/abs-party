@@ -38,7 +38,7 @@
                 @click="playChapter(c)"
               >
                 <span class="chapter-title">{{ c.title }}</span>
-                <span class="chapter-time">{{ fmt(c.start) }}</span>
+                <span class="chapter-time">{{ fmt(prefs.chapterLengths ? chapterLength(i) : c.start) }}</span>
               </button>
             </li>
           </ol>
@@ -217,7 +217,8 @@ import { useWakeLock } from '../composables/useWakeLock.js'
 import { useMediaSession } from '../composables/useMediaSession.js'
 import { defaultBookmarkTitle, shortenTitle } from '../utils/title.js'
 import { createRoomClock } from '../utils/roomClock.js'
-import { alignSpot, chapterSpan, currentChapterIndex } from '../utils/chapters.js'
+import { createAlignPlan } from '../utils/alignPlan.js'
+import { chapterSpan, currentChapterIndex } from '../utils/chapters.js'
 import { fmt } from '../utils/time.js'
 import { whenPlayable } from '../utils/playable.js'
 import { DEFAULT_ROOM_SETTINGS, loadRoomSettings, saveRoomSettings, normalizeRoomSettings } from '../utils/roomSettings.js'
@@ -316,22 +317,39 @@ const { handleMessage: applySyncMsg, follow, behind } = useSyncEngine(player, rt
 
 // Drift correction: compare against the room clock
 let lastDriftCheck = 0
+let alignPlan = null // one per book
+let alignTimer = null
 function checkDrift() {
   if (performance.now() - lastDriftCheck < DRIFT_CHECK_MS * 0.9) return
   lastDriftCheck = performance.now()
   if (!playerReady.value || buffering.value || !clock.isPlaying() || !player.isPlaying.value) return
   const target = clock.current()
-  follow(target, alignSpot(chapters.value, target))
+  const { spot, next } = alignPlan(target, chapters.value, player.duration.value)
+  follow(target, spot)
+  // The next moment to re-align may be a short pause: be there on time
+  clearTimeout(alignTimer)
+  const wait = next === null ? Infinity : (next - target) / player.audio.playbackRate * 1000
+  if (wait < DRIFT_CHECK_MS * 3) {
+    alignTimer = setTimeout(() => {
+      lastDriftCheck = -Infinity
+      checkDrift()
+    }, wait + 5)
+  }
 }
 const driftTimer = setInterval(checkDrift, DRIFT_CHECK_MS)
 // Browsers slow down timers of pages in the background, but not this event
 player.audio.addEventListener('timeupdate', checkDrift)
 onUnmounted(() => {
   clearInterval(driftTimer)
+  clearTimeout(alignTimer)
   player.audio.removeEventListener('timeupdate', checkDrift)
 })
 
 const currentChapter = computed(() => currentChapterIndex(chapters.value, player.currentTime.value))
+function chapterLength(index) {
+  const span = chapterSpan(chapters.value, index, player.duration.value)
+  return span ? span.end - span.start : 0
+}
 // The part of the book the progress bar covers
 const bar = computed(() => {
   const chapter = roomSettings.chapter_progress
@@ -632,6 +650,7 @@ function openBook(item) {
 async function switchPlayerTo(item) {
   const outdated = () => left || openedBook !== item.id
   if (outdated()) return
+  alignPlan = createAlignPlan(player.findQuiet)
   chapters.value = []
   bookmarks.value = []
   try {

@@ -99,15 +99,15 @@ describe('follow', () => {
 
   it('leaves a barely noticeable gap alone', () => {
     const { player, follow } = setup()
-    follow(100.05)
-    follow(99.95)
+    follow(100.025)
+    follow(99.975)
     expect(player.setNudge).not.toHaveBeenCalled()
     expect(player.seekTo).not.toHaveBeenCalled()
   })
 
   it('closes a small gap by speed, until nearly exact', () => {
     const { player, follow, onDesync } = setup()
-    for (const target of [100.9, 100.1, 100.04, 100.01]) follow(target)
+    for (const target of [100.9, 100.1, 100.02, 100.005]) follow(target)
     expect(player.setNudge.mock.calls.flat()).toEqual([0.03, 0.03, 0.01, 0])
     follow(99.9) // ahead of the room
     expect(player.setNudge).toHaveBeenLastCalledWith(-0.01)

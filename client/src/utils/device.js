@@ -7,6 +7,7 @@ const MOBILE_HINT_KEY = 'absPartyMobileHintDismissed'
 const PREFS_KEY = 'absPartyDevicePrefs'
 const DEFAULT_PREFS = {
   showLog: true,
+  chapterLengths: false, // in the chapter list, instead of where chapters start
   audioTiming: 0, // ms to play ahead of the room, to make up for slow speakers
 }
 

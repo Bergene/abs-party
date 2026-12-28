@@ -153,11 +153,19 @@ export async function prepareExactTrack(sessionId, track, retryDelayMs = 2000) {
     const result = await fetch(url).then((r) => (r.ok ? r.json() : { failed: true })).catch(() => ({ failed: true }))
     if (result.exact) return { timeline: result.timeline }
     if (result.pending) continue
+    if (result.checked === false) break
     if (!result.failed) return null
     if (++failures === 3) break
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
   }
   throw new Error("The party server couldn't check the audio file")
+}
+
+/** The quietest moment between two times in the track, or null if the party server can't tell */
+export async function findQuietMoment(sessionId, track, from, to) {
+  const span = new URLSearchParams({ from: from.toFixed(3), to: to.toFixed(3) })
+  const r = await fetch(`/api/audio/${sessionId}/${track.index ?? 1}/quiet?${span}`)
+  return r.ok ? (await r.json()).at : null
 }
 
 export async function syncProgress(sessionId, currentTime, timeListened) {

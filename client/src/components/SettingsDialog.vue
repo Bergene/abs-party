@@ -40,6 +40,11 @@
                  @change="e => $emit('device', 'showLog', e.target.checked)" />
           <span>Show the log at the bottom</span>
         </label>
+        <label class="setting">
+          <input type="checkbox" :checked="device.chapterLengths"
+                 @change="e => $emit('device', 'chapterLengths', e.target.checked)" />
+          <span>Chapter list shows how long chapters are, not where they start</span>
+        </label>
         <label class="setting" :class="{ readonly: !wakeLockSupported }">
           <input type="checkbox" :checked="keepAwake" :disabled="!wakeLockSupported"
                  @change="e => $emit('keep-awake', e.target.checked)" />
@@ -61,6 +66,7 @@
           </p>
         </div>
       </section>
+      <p class="note">ABS Party {{ version }}, built {{ built }}</p>
     </div>
   </dialog>
 </template>
@@ -79,6 +85,9 @@ const props = defineProps({
   /** See useAbsPlayer */
   source: { type: String, default: null },
 })
+// Set by vite.config.js
+const version = __APP_VERSION__
+const built = new Date(__BUILD_TIME__).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
 const SOURCES = {
   exact: 'corrected index from the party server',
   original: 'original file, checked and fine',
