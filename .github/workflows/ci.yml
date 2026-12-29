@@ -6,17 +6,12 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish images (sha-… tag only)
-        type: boolean
-        default: false
 
 env:
-  GHCR_IMAGE: ghcr.io/${{ github.repository }}
-  DOCKERHUB_IMAGE: docker.io/0xpr03/abs-party
-  # Publish from main, v* tags, or a manual run with "publish"; otherwise only build
-  PUBLISH: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+  # Written out because image names must be lower case, unlike github.repository
+  IMAGE: ghcr.io/bergene/abs-party
+  # Publish from main and v* tags, also when started by hand; otherwise only build
+  PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
 
 permissions:
   contents: read
@@ -83,7 +78,7 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ${{ env.GHCR_IMAGE }}
+          images: ${{ env.IMAGE }}
       - uses: docker/login-action@v3
         if: env.PUBLISH == 'true'
         with:
@@ -97,7 +92,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          tags: ${{ env.GHCR_IMAGE }}
+          tags: ${{ env.IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
@@ -118,7 +113,6 @@ jobs:
   publish:
     needs: image
     if: needs.image.outputs.publish == 'true'
-    environment: docker push  # Docker Hub secrets
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -134,25 +128,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: |
-            ${{ env.GHCR_IMAGE }}
-            ${{ env.DOCKERHUB_IMAGE }}
+          images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=semver,pattern={{version}}
             type=sha
-      - name: Tag multi-arch image (copied from GHCR to Docker Hub)
+      - name: Tag multi-arch image
         working-directory: ${{ runner.temp }}/digests
         run: |
-          for image in "$GHCR_IMAGE" "$DOCKERHUB_IMAGE"; do
-            tags=$(jq -r --arg img "$image" '.tags[] | select(startswith($img + ":")) | "-t " + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-            docker buildx imagetools create $tags $(printf "$GHCR_IMAGE@sha256:%s " *)
-          done
+          tags=$(jq -r '.tags[] | "-t " + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create $tags $(printf "$IMAGE@sha256:%s " *)

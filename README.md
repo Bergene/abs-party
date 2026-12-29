@@ -13,7 +13,7 @@ abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of 
 **Compatibility and installation**
 
 - Support for Audiobookshelf 3.0 and its new login tokens, which are renewed while you listen.
-- Installation straight from this repository with Portainer.
+- Installation with Portainer from a ready-made image.
 - Separate Audiobookshelf addresses for the container and for browsers (`ABS_PUBLIC_URL`).
 - Updates show up right away, without old pages lingering in the browser's cache.
 
@@ -44,7 +44,7 @@ abs-party was created by [0xpr03](https://github.com/0xpr03). This is a fork of 
 - A larger, scrollable log, which can be hidden.
 - Bookmarks without a title are named after the chapter and the time in it: `Chapter 4 - 12:34 - 2026-01-31 20:15:00`.
 
-These changes are only available from this repository. There is no ready-made Docker image of this fork: Portainer builds it from the source code here.
+GitHub builds the Docker image of this fork, `ghcr.io/bergene/abs-party`, after every change to `main`, for amd64 and arm64.
 
 ## Install with Portainer
 
@@ -61,7 +61,7 @@ These changes are only available from this repository. There is no ready-made Do
    | `ABS_PUBLIC_URL` | `ABS_BASE_URL` | Your Audiobookshelf address as reached from listeners' browsers, if that's a different one |
    | `ABS_PARTY_PORT` | `3456` | Port abs-party gets on the Docker host |
 
-4. Choose **Deploy the stack**. The first build takes a few minutes.
+4. Choose **Deploy the stack**. If the image is refused with `denied` or `unauthorized`, the package is private: add `ghcr.io` under **Registries** in Portainer, with a GitHub token (classic) that has `read:packages`.
 5. Open `http://<docker host>:3456` and sign in with your Audiobookshelf account.
 
 ### Which Audiobookshelf address?
@@ -78,9 +78,9 @@ To use abs-party over the internet, put it behind an HTTPS reverse proxy that po
 
 ### Updating
 
-Open the stack in Portainer and choose **Pull and redeploy**. The image is rebuilt from the latest version of this repository. Open rooms are closed by the restart.
+Open the stack in Portainer and choose **Pull and redeploy**. It downloads the latest image. After a change to `main`, wait until the **CI** run under **Actions** on GitHub is green; until then you get the previous image. Open rooms are closed by the restart.
 
-To check that it worked, reload the page, enter a room and open **Settings**: the version and the time it was built are at the bottom. If there was nothing new to build, the time stays the same.
+To check that it worked, reload the page, enter a room and open **Settings**: the version and the time it was built are at the bottom. If there was no newer image, both stay the same.
 
 ## How it works
 
@@ -148,7 +148,9 @@ cd server && cargo run                    # Rust 1.85+
 cd client && npm install && npm run dev   # http://localhost:5173, proxies /api and /ws to :3456
 ```
 
-Tests: `cargo test` in `server/`, `npm test` in `client/`.
+Tests: `cargo test` in `server/`, `npm test` in `client/`. GitHub runs them before it publishes an image.
+
+To build the image yourself: `docker build -t abs-party .`
 
 ## License
 

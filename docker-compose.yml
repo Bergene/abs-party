@@ -1,10 +1,10 @@
-# Builds from source. In Portainer: Stacks > Add stack > Repository, and set the variables
+# Runs the image that GitHub builds from this repository. In Portainer: Stacks > Add stack > Repository, and set the variables
 # below under "Environment variables" (see README).
 services:
   abs-party:
-    build: .
-    # Rebuild on every deploy; otherwise an update would keep running the old image
-    pull_policy: build
+    image: ghcr.io/bergene/abs-party:latest
+    # Look for a newer image on every deploy; otherwise an update would keep running the old one
+    pull_policy: always
     ports:
       - "${ABS_PARTY_PORT:-3456}:3456"
     environment:
