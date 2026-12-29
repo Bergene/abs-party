@@ -134,11 +134,55 @@ describe('follow', () => {
     follow(100, 'b')
     expect(player.seekTo).not.toHaveBeenCalled() // in the middle of a chapter
     follow(100.01, 'c')
-    expect(player.seekTo.mock.calls).toEqual([[100.01]])
+    expect(player.seekTo.mock.calls).toEqual([[100.01 + 0.1]])
     expect(onDesync).not.toHaveBeenCalled()
     at(140)
     follow(100, 'd')
     expect(player.seekTo).toHaveBeenCalledTimes(1)
+  })
+
+  it('learns how late it is after re-aligning, and aims ahead', () => {
+    const { player, follow, at } = setup()
+    // This player loses 0.2 s with every seek
+    let position = 100
+    player.position.mockImplementation(() => position)
+    player.seekTo.mockImplementation((to) => { position = to - 0.2 })
+    const errors = []
+    for (let i = 0; i < 4; i++) {
+      at(i * 300)
+      follow(100, `spot ${i}`)
+      player.setNudge.mockClear()
+      at(i * 300 + 0.3)
+      follow(100, `spot ${i}`)
+      expect(player.setNudge).not.toHaveBeenCalled() // not going yet
+      at(i * 300 + 0.5)
+      follow(100, `spot ${i}`)
+      errors.push(+(100 - position).toFixed(3))
+    }
+    expect(errors).toEqual([0, 0.1, 0, 0])
+  })
+
+  it('tries once more if it lands far off', () => {
+    const { player, follow, at } = setup()
+    let position = 100
+    let loss = 0.5
+    player.position.mockImplementation(() => position)
+    player.seekTo.mockImplementation((to) => { position = to - loss })
+    const check = (t, spot) => { at(t); follow(100, spot) }
+    check(0, 'a')
+    check(300, 'b')
+    expect(position).toBeCloseTo(99.6)
+    check(300.5, 'b')
+    expect(position).toBeCloseTo(100)
+    check(301, 'b')
+    expect(player.seekTo).toHaveBeenCalledTimes(2)
+    // Now it's a different delay every time: no use in jumping again and again
+    player.seekTo.mockImplementation((to) => { loss += 0.3; position = to - loss })
+    check(600, 'c')
+    check(600.5, 'c')
+    check(601, 'c')
+    check(601.5, 'c')
+    expect(player.seekTo).toHaveBeenCalledTimes(4)
   })
 
   it('does not interrupt audio that is still loading', () => {

@@ -16,6 +16,14 @@ const SEEK_WAIT_MIN_MS = 8_000
 const SEEK_WAIT_MAX_MS = 60_000
 // Not more often than this, as it can be heard as a very short pause
 const REALIGN_WAIT_MS = 120_000
+// A player takes a moment to get going after a seek, which makes it late: 0.05-0.6 s, depending
+// on browser, book and computer. This is our guess until we've measured it...
+const FIRST_LAG = 0.1
+// ...which only works once it's really playing again
+const LANDING_MS = 400
+const MAX_LAG = 1
+// Still this far off: try once more with what we just measured, as speed takes long to close it
+const RETRY_ABOVE = 0.12
 // Close enough to start from what's already buffered
 const START_TOLERANCE = 0.3
 
@@ -27,6 +35,10 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
   let seekWait = SEEK_WAIT_MIN_MS
   let lastSpot
   let alignedAt = now()
+  // How late we are after re-aligning, and since when we've been waiting to measure it
+  let lag = FIRST_LAG
+  let landingSince = null
+  let retried = false
 
   function setNudge(value) {
     nudge = value
@@ -35,7 +47,20 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
 
   function seekTo(position) {
     alignedAt = now()
+    landingSince = null
     player.seekTo(position)
+  }
+
+  /** Aims ahead, to be in the right place by the time the pause we do this in is over */
+  function realign(target) {
+    setNudge(0)
+    seekTo(target + lag)
+    landingSince = now()
+  }
+
+  function learnLag(gap) {
+    landingSince = null
+    lag = Math.min(MAX_LAG, Math.max(0, lag + gap))
   }
 
   function handleMessage(msg) {
@@ -74,17 +99,29 @@ export function useSyncEngine(player, rtt, onDesync, now = () => performance.now
    * start of a chapter, or in a quiet moment (see utils/alignPlan.js).
    */
   function follow(target, spot) {
+    if (landingSince !== null && now() - landingSince < LANDING_MS) return
     // Still loading: seeking again would only start that over
-    if (!player.hasData()) return
+    if (!player.hasData()) {
+      landingSince = null // says nothing about the next time
+      return
+    }
     const gap = target - player.position()
+    if (landingSince !== null) {
+      learnLag(gap)
+      if (Math.abs(gap) > RETRY_ABOVE && !retried) {
+        retried = true
+        realign(target)
+        return
+      }
+    }
     const off = Math.abs(gap)
     behind.value = gap
 
     const reached = lastSpot !== undefined && spot !== lastSpot
     lastSpot = spot
     if (reached && now() - alignedAt >= REALIGN_WAIT_MS) {
-      setNudge(0)
-      seekTo(target)
+      retried = false
+      realign(target)
       return
     }
 
